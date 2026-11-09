@@ -43,6 +43,12 @@ struct CallStats {
   int hp1 = 0, hp2 = 0, hp0 = 0;
   int alen_med = 0, alen_min = 0, alen_max = 0;
   int n_sup = 0; // supporting reads actually found in the tumour BAM
+  // Tumour reads spanning the breakpoint that do not support this record
+  // (mean of the two breakpoints for DEL/DUP/INV), and the VAF from them:
+  // n_sup/(n_sup+t_ref), with t_ref-n_sup in place of t_ref for DUP.
+  // -1 when n_sup is 0: not measured, see collect_call_stats().
+  int t_ref = -1;
+  float vaf = -1;
   // Normal side, filled by Caller::collect_call_stats().
   int n_exam = -1;    // reads passing flag/MAPQ and spanning the breakpoint
   int n_lowq = -1;    // reads dropped for MAPQ alone (min_mapq is strict)

@@ -128,8 +128,15 @@ ostream &operator<<(ostream &os, const SV &sv) {
   // one where the normal was never looked at rather than one found empty.
   os << "HP1=" << sv.stats.hp1 << ";HP2=" << sv.stats.hp2 << ";HP0="
      << sv.stats.hp0 << ";"
-     << "NSUP=" << sv.stats.n_sup << ";"
-     << "ALEN=" << sv.stats.alen_med << ";ALENMIN=" << sv.stats.alen_min
+     << "NSUP=" << sv.stats.n_sup << ";";
+  if (sv.stats.vaf >= 0) {
+    // snprintf, not setprecision: the stream is cout, and its precision would
+    // stay changed for everything printed after this record.
+    char vaf[16];
+    snprintf(vaf, sizeof(vaf), "%.3f", sv.stats.vaf);
+    os << "TDR=" << sv.stats.t_ref << ";VAF=" << vaf << ";";
+  }
+  os << "ALEN=" << sv.stats.alen_med << ";ALENMIN=" << sv.stats.alen_min
      << ";ALENMAX=" << sv.stats.alen_max << ";";
   if (sv.stats.n_exam >= 0) {
     os << "NEXAM=" << sv.stats.n_exam << ";NLOWQ=" << sv.stats.n_lowq

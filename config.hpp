@@ -72,6 +72,7 @@ static const char CALL_USAGE_MESSAGE[] =
   "      --gate-tol-frac <FLOAT>          relative tolerance of the ALEN match (default: 0.25)\n"
   "      --gate-q <FLOAT>                 P(a normal read of the event's haplotype shows a het) (default: 0.85)\n"
   "      --gate-conf <FLOAT>              below this confidence a call is flagged LOWPOWER (default: 0.95)\n"
+  "      --min-vaf <FLOAT>                flag PASS calls with tumour VAF below this as LOWVAF (default: 0, off)\n"
   "      --germline-realign               re-align normal reads with the tumor's ksw2 for the germline test (experimental)\n"
   "      --germline-realign-margin <INT>  flank added to the SV window when re-aligning normal reads (default: 300)\n"
   "      --no-merge-del                   do not merge D operations of the same alignment split by a short aligned stretch\n"
@@ -244,6 +245,9 @@ public:
   int gate_depth_factor = 10;
   float gate_q = 0.85;   // P(a normal read of the right haplotype shows a het)
   float gate_conf = 0.95;
+  // --min-vaf: PASS records whose tumour VAF (NSUP/(NSUP+TDR)) is below it
+  // become LOWVAF. 0 disables it; nanomonsv and Severus both default to 0.05.
+  float min_vaf = 0;
   bool germline_realign = true;
   int germline_realign_margin = 300; // (unused: window is now the cluster interval)
   int germline_realign_max_len = 15000; // skip realign when cl_e-cl_s exceeds this

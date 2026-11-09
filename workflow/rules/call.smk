@@ -2,7 +2,8 @@
 # vespa call.
 #
 # The normal EC alignments feed the in-call germline filter and the post-call
-# gates (FILTER GERMLINE, LOWPOWER, POLYNORMAL, REPEATDEPTH). HP tags, when
+# gates (FILTER GERMLINE, LOWPOWER, POLYNORMAL, REPEATDEPTH); call.min_vaf > 0
+# adds FILTER LOWVAF. HP tags, when
 # present, are read from the tumor BAM for the per-haplotype split before POA,
 # and from both BAMs by the gates.
 # ============================================================
@@ -27,6 +28,8 @@ rule call:
         weight=CALL["min_cluster_weight"],
         min_len=CALL["min_sv_length"],
         mapq=CALL["min_mapq"],
+        # passed only when set, so that a vespa older than --min-vaf still runs
+        min_vaf=f"--min-vaf {CALL['min_vaf']}" if float(CALL["min_vaf"]) > 0 else "",
         clipped="--clipped --no-clipped-fallback" if CALL["clipped"] else "",
         noht="--noht" if CALL["noht"] else "",
         bed=f"--bed-exclusion {EXCL_BED}" if EXCL_BED else "",
@@ -46,7 +49,7 @@ rule call:
         {params.vespa} call --reference {input.ref} --bam {input.tumor} --sfs {input.sfs} \
             --normal-contigs-bam {input.normal} {params.bed} \
             --min-cluster-weight {params.weight} --min-sv-length {params.min_len} \
-            --min-mapq {params.mapq} {params.clipped} {params.noht} {params.dumps} \
+            --min-mapq {params.mapq} {params.min_vaf} {params.clipped} {params.noht} {params.dumps} \
             {params.extra} --threads {threads} > {output.vcf} 2> {log}
         """
 

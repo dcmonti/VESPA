@@ -58,6 +58,7 @@ DEFAULTS = {
         "min_cluster_weight": 5,
         "min_sv_length": 50,
         "min_mapq": 60,
+        "min_vaf": 0,
         "clipped": True,
         "noht": False,
         "save_clusters": False,

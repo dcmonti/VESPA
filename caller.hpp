@@ -177,6 +177,8 @@ private:
   // Post-call gates: drop germline (gate A), flag LOWPOWER (gate B). Separate
   // from collect_call_stats so that description and decision stay apart.
   void apply_gates(vector<SV> &recs);
+  // --min-vaf: flag PASS records whose tumour VAF is below it as LOWVAF.
+  void apply_min_vaf(vector<SV> &recs);
   // Germline check for breakend-like events (BND/INV) using the split (SA)
   // alignments of the normal contigs instead of CIGAR I/D ops.
   bool is_germline_breakend(const SV &sv, int t);

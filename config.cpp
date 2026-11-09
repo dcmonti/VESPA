@@ -57,6 +57,7 @@ Configuration::Configuration()
     ("no-germline-diff", "", cxxopts::value<bool>()->default_value("false")) // disable difference-based germline test
     ("no-gates", "", cxxopts::value<bool>()->default_value("false"))     // disable the post-call GERMLINE/LOWPOWER gates
     ("gate-min-reads", "", cxxopts::value<int>())                        // normal reads matching ALEN to drop a call as germline
+    ("min-vaf", "", cxxopts::value<float>())                             // flag PASS calls with tumour VAF below this as LOWVAF
     ("gate-tol-frac", "", cxxopts::value<float>())                       // relative tolerance of the ALEN match
     ("gate-q", "", cxxopts::value<float>())                              // P(a normal read of the right haplotype shows a het)
     ("gate-conf", "", cxxopts::value<float>())                           // below this confidence a call is flagged LOWPOWER
@@ -159,6 +160,8 @@ void Configuration::parse(int argc, char **argv) {
     gate_q = results["gate-q"].as<float>();
   if (results.count("gate-conf"))
     gate_conf = results["gate-conf"].as<float>();
+  if (results.count("min-vaf"))
+    min_vaf = results["min-vaf"].as<float>();
   if (results.count("no-germline-diff") && results["no-germline-diff"].as<bool>())
     germline_diff = false;
   // diploid_poa, germline_realign and require_sfs_overlap now default to ON.

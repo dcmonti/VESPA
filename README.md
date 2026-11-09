@@ -148,9 +148,12 @@ bcftools sort calls.unsorted.vcf -o calls.vcf
 `--normal-contigs-bam` is the alignment of the corrected normal reads.
 `--bed-exclusion` drops calls in the given regions (e.g., centromeres and telomeres).
 `--min-cluster-weight` is the minimum number of tumor reads supporting a call: higher values increase precision at the cost of recall; we use 5 by default.
+`--min-vaf` flags as `LOWVAF` the calls whose tumor variant allele fraction is below the given value (default: 0, disabled).
+The VAF is written in `INFO/VAF` in any case, from the supporting reads (`NSUP`) and the tumor reads that span the breakpoint without supporting the call (`TDR`), so the threshold can also be applied afterwards, e.g. `bcftools filter -m+ -s LOWVAF -e 'FILTER="PASS" && INFO/VAF<0.05'`.
 
 Calls that the normal reads show as germline are removed.
 The other germline filters flag a call in the `FILTER` field instead of removing it: `GERMLINE`, `LOWPOWER` (too few normal reads to rule out a germline event), `POLYNORMAL` (the locus is length-polymorphic in the normal sample) and `REPEATDEPTH` (the normal depth is far above the median: a mismapping sink).
+With `--min-vaf`, calls below the threshold are flagged `LOWVAF`.
 Somatic calls are those with `FILTER=PASS`.
 
 ## Reproducing the paper

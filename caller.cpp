@@ -386,6 +386,7 @@ void Caller::run() {
     spdlog::info("Writing {} SVs.", svs.size());
     collect_call_stats(svs);
     apply_gates(svs);
+    apply_min_vaf(svs);
     write_vcf();
   }
 
@@ -960,10 +961,12 @@ void Caller::run() {
     spdlog::info("Writing {} SVs.", svs.size());
     collect_call_stats(svs);
     apply_gates(svs);
+    apply_min_vaf(svs);
     write_vcf();
 
     collect_call_stats(kept);
     apply_gates(kept);
+    apply_min_vaf(kept);
     pair_bnd_mates(kept);
     prov_calls(kept);
     for (const SV &sv : kept)
@@ -2031,6 +2034,18 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     // ---- tumour: haplotype and carried length of the supporting reads ----
     // The read set is the one named in the record, so anyone can re-derive
     // these from the VCF plus the BAM.
+    //
+    // The same pass also counts the REFERENCE reads behind the VAF: primary
+    // alignments passing --min-mapq that span a breakpoint and are NOT in the
+    // read set. Counting "spanning minus supporting" rather than "spanning"
+    // matters for split-read calls: a clipped supporting read usually does not
+    // span the breakpoint in its primary alignment, so NSUP/spanning would
+    // undercount, or exceed 1. Events with two breakpoints on this record
+    // (DEL/DUP/INV) average the two counts, as Severus does; INS and BND have
+    // one. The criteria are those of n_exam on the normal side.
+    const bool two_bp = sv_len > 0 && (sv.type == "DEL" || sv.type == "DUP" ||
+                                       sv.type == "INV");
+    const int bp2 = sv.s + sv_len;
     if (tbam && tidx && thdr) {
       unordered_set<string> want_names;
       _read_set(sv, want_names);
@@ -2039,11 +2054,24 @@ void Caller::collect_call_stats(vector<SV> &recs) {
         if (it) {
           unordered_set<string> seen; // a read can have several alignments here
           vector<int> lens;
+          int ref1 = 0, ref2 = 0;
           while (sam_itr_next(tbam, it, aln) > 0) {
             if (aln->core.flag & (BAM_FSECONDARY | BAM_FUNMAP))
               continue;
             string qn = bam_get_qname(aln);
-            if (!want_names.count(qn) || !seen.insert(qn).second)
+            if (!want_names.count(qn)) {
+              // One primary per read, so no deduplication is needed here.
+              if (!(aln->core.flag & BAM_FSUPPLEMENTARY) &&
+                  (int)aln->core.qual >= (int)config->min_mapq) {
+                const int a0 = aln->core.pos, a1 = (int)bam_endpos(aln) - 1;
+                if (a0 <= sv.s && a1 >= sv.s)
+                  ++ref1;
+                if (two_bp && a0 <= bp2 && a1 >= bp2)
+                  ++ref2;
+              }
+              continue;
+            }
+            if (!seen.insert(qn).second)
               continue;
             uint8_t *hp_aux = bam_aux_get(aln, "HP");
             int hp = hp_aux ? bam_aux2i(hp_aux) : 0;
@@ -2067,6 +2095,25 @@ void Caller::collect_call_stats(vector<SV> &recs) {
               lens.push_back(best);
           }
           sv.stats.n_sup = (int)seen.size();
+          // Integer mean, as Severus' DR. Left unset (and VAF absent) when no
+          // supporting read was found here: that is a failure to measure, and
+          // --min-vaf must not read it as a VAF of 0.
+          if (sv.stats.n_sup > 0) {
+            sv.stats.t_ref = two_bp ? (ref1 + ref2) / 2 : ref1;
+            // A tandem duplication keeps both reference junctions (A|s and
+            // e|B) on the ALT allele too: only e|s is new. So t_ref counts the
+            // ALT molecules as well, R + V instead of R, and NSUP/(NSUP+t_ref)
+            // reads V/(2V+R). Take V back out. On HG008 (t05, 54 DUP TPs) this
+            // moves the median difference from svviz2's VAF from -0.20 to
+            // -0.12; DEL and BND, which have no such ambiguity, sit at +0.01
+            // and +0.03. INV does not need it: an ALT read crossing s is
+            // clipped there, so it is a supporting read, not a spanning one.
+            const int ref = sv.type == "DUP"
+                                ? max(0, sv.stats.t_ref - sv.stats.n_sup)
+                                : sv.stats.t_ref;
+            sv.stats.vaf =
+                (float)sv.stats.n_sup / (float)(sv.stats.n_sup + ref);
+          }
           if (!lens.empty()) {
             sort(lens.begin(), lens.end());
             sv.stats.alen_min = lens.front();
@@ -2294,6 +2341,34 @@ void Caller::apply_gates(vector<SV> &recs) {
                "{} LOWPOWER (B), {} PASS",
                n_germ, n_poly_g, n_depth, n_low,
                recs.size() - n_germ - n_poly_g - n_depth - n_low);
+}
+
+// --min-vaf: the tumour-side counterpart of --min-cluster-weight, as a fraction
+// of the locus instead of a read count (nanomonsv --min_tumor_VAF, Severus
+// --vaf-thr, both 0.05). Independent of --no-gates: it says nothing about the
+// normal. Flags, does not drop, for the same reason as the gates: with VAF in
+// INFO the threshold can be swept on the VCF without re-running. Only PASS
+// records are touched, so LOWVAF means "would otherwise pass", and a record
+// whose VAF could not be measured is left as it is.
+void Caller::apply_min_vaf(vector<SV> &recs) {
+  if (config->min_vaf <= 0)
+    return;
+  size_t n_low = 0, n_unmeasured = 0;
+  for (SV &sv : recs) {
+    if (sv.stats.vaf < 0) {
+      ++n_unmeasured;
+      continue;
+    }
+    if (sv.filter != "PASS" || sv.stats.vaf >= config->min_vaf)
+      continue;
+    sv.filter = "LOWVAF";
+    ++n_low;
+    spdlog::debug("[MIN_VAF][LOWVAF] {} nsup={} tdr={} vaf={:.3f} (< {:.3f})",
+                  sv.idx, sv.stats.n_sup, sv.stats.t_ref, sv.stats.vaf,
+                  config->min_vaf);
+  }
+  spdlog::info("[MIN_VAF] {} LOWVAF (VAF < {}), {} without a VAF left as is",
+               n_low, config->min_vaf, n_unmeasured);
 }
 
 // True if the reference has an N within +-window bp of a (1-based) position.
@@ -2909,6 +2984,9 @@ void Caller::print_vcf_header() {
        << endl;
   cout << "##FILTER=<ID=POLYNORMAL,Description=\"The locus is length-polymorphic in the normal: at least gate_poly_frac of the spanning normal reads carry a same-type indel, regardless of its size (gate C).\">"
        << endl;
+  cout << "##FILTER=<ID=LOWVAF,Description=\"Tumour VAF (INFO/VAF) below "
+          "--min-vaf\">"
+       << endl;
   cout << "##FILTER=<ID=REPEATDEPTH,Description=\"Normal spanning depth exceeds gate_depth_factor times the median over the run: a mismapping sink, not a callable locus (gate D).\">"
        << endl;
   cout << "##INFO=<ID=VARTYPE,Number=A,Type=String,Description=\"Variant "
@@ -2990,6 +3068,17 @@ void Caller::print_vcf_header() {
        << endl;
   cout << "##INFO=<ID=NSUP,Number=1,Type=Integer,Description=\"Supporting "
           "reads located in the tumour BAM at this locus\">"
+       << endl;
+  cout << "##INFO=<ID=TDR,Number=1,Type=Integer,Description=\"Tumour reads "
+          "passing --min-mapq that span the breakpoint and do not support this "
+          "record (primary alignments; mean of the two breakpoints for "
+          "DEL/DUP/INV)\">"
+       << endl;
+  cout << "##INFO=<ID=VAF,Number=1,Type=Float,Description=\"Tumour variant "
+          "allele fraction, NSUP/(NSUP+TDR); for DUP NSUP/(NSUP+max(0,TDR-NSUP)), "
+          "since a tandem duplication keeps both reference junctions on the "
+          "ALT allele. Absent when no supporting read was found in the tumour "
+          "BAM\">"
        << endl;
   cout << "##INFO=<ID=ALEN,Number=1,Type=Integer,Description=\"Median "
           "same-type indel length carried by the supporting reads (0 for "

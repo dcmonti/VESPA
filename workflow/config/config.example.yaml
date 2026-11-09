@@ -111,6 +111,10 @@ call:
   min_cluster_weight: 5
   min_sv_length: 50
   min_mapq: 60
+  # Flag as LOWVAF the PASS calls whose tumor VAF (INFO/VAF) is below this;
+  # 0 disables it. The VAF is in the VCF either way, so the threshold can also
+  # be applied afterwards with bcftools.
+  min_vaf: 0
   # Also call from clipped alignments with SA tags (needed for INV, BND and
   # large DUP); paired-clip calls without SA are always disabled.
   clipped: true
