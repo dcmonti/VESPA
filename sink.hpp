@@ -17,7 +17,8 @@ using namespace std;
 // Where the NORMAL piles up many times its usual depth (a satellite collapsed
 // in the reference) no call is trustworthy, and gate D already flags such calls
 // as REPEATDEPTH -- but only after the clustering, whose cost there is out of
-// all proportion: on HCC1395 one 22 kb interval of chr16 holds 467,661 SFSs.
+// all proportion: a single ~20 kb interval can hold hundreds of thousands of
+// SFSs.
 // The mask drops those SFSs before the HAC. Gate D stays where it is.
 //
 // - Reference depth: median normal depth at SINK_POSITIONS random autosomal

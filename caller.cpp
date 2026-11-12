@@ -56,16 +56,15 @@ uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
 // Tolerance, in bp, when matching an SA entry back to the candidate breakend.
 // The clip cluster key and an SA start differ by the usual aligner jitter plus
 // whatever the cluster radius folded in; 500 is well inside the distance to any
-// unrelated junction and was checked against the COLO829 truthset_53 locus.
+// unrelated junction.
 static const int PARTNER_SA_TOL = 500;
 // Templated-insertion reclassification (see the block in Caller::run).
 // MIN_DEL_LEN: below this a "deletion" is too short for the replaced-segment
 //   reasoning to mean anything.
-// MIN_READS: on COLO829 the true fragment is carried by 2 reads out of 136, and
-//   of the 30 emitted deletions exactly ONE has any unexplained cross-contig
-//   group at all -- all 27 true positives have none. The population is that
-//   clean, which is why 2 is defensible here; it must be re-measured before
-//   trusting it on another sample.
+// MIN_READS: a true fragment can be carried by as few as 2 reads out of more
+//   than a hundred, while deletions with any unexplained cross-contig group at
+//   all are rare. 2 relies on that cleanliness and should be re-measured on
+//   samples of a different kind.
 // MAX_FRAG_RATIO: the fragment must be at least this many times shorter than
 //   the deletion it sits in.
 static const uint TEMPL_MIN_DEL_LEN = 200;
@@ -96,9 +95,8 @@ static uint sa_cigar_ref_span(const char *cig, const char *end) {
 // and a read crossing either junction reports the same SA segment.
 //
 // Tolerance is deliberately tight (PARTNER_SA_TOL/5): two DISTINCT templated
-// insertions a few kb apart are a real configuration on COLO829
-// (truthset_19/20 and truthset_52/53 sit 5-30 kb apart), and a long read
-// crossing both reports both fragments. Grouping them together would merge two
+// insertions a few kb apart (5-30 kb) are a real configuration, and a long
+// read crossing both reports both fragments. Grouping them together would merge two
 // separate events.
 vector<Caller::SAFragment>
 Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
@@ -160,7 +158,7 @@ Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
           // Strand RELATIVE to this record, not the SA's absolute one: the same
           // fragment carried by reads of both orientations reports opposite SA
           // strands, and keying on the absolute one split it into two groups
-          // that tripped the abstention (truthset_19/20 with pbmm2: 2+2 reads).
+          // that tripped the abstention (e.g. 2+2 reads).
           // It is also what the consumer means: f.reverse = inverted with
           // respect to the host, same_strand = !f.reverse.
           const bool flip = rev != ((aln->core.flag & BAM_FREVERSE) != 0);
@@ -248,6 +246,73 @@ uint Caller::count_partner_sa_reads(samFile *bam, hts_idx_t *idx,
   return count;
 }
 
+// Comma-separated read names of `src` appended to `dst`, skipping the ones
+// already there. dst keeps its order and src's new names follow in src's order,
+// so the result is a function of the two inputs only.
+static void union_names(string &dst, const string &src) {
+  unordered_set<string> have;
+  size_t b = 0;
+  while (b < dst.size()) {
+    size_t e = dst.find(',', b);
+    if (e == string::npos)
+      e = dst.size();
+    if (e > b)
+      have.insert(dst.substr(b, e - b));
+    b = e + 1;
+  }
+  b = 0;
+  while (b < src.size()) {
+    size_t e = src.find(',', b);
+    if (e == string::npos)
+      e = src.size();
+    if (e > b) {
+      string n = src.substr(b, e - b);
+      if (have.insert(n).second) {
+        if (!dst.empty())
+          dst += ",";
+        dst += n;
+      }
+    }
+    b = e + 1;
+  }
+}
+
+static size_t count_names(const string &names);
+
+// `names` (reads of a chain junction group) join sv's supporting
+// reads (READS and SA_READS, as a chain BND lists them). WEIGHT grows by the
+// number of those reads NOT already supporting sv, so a read is counted once.
+// Returns that number.
+static uint add_chain_support(SV &sv, const vector<string> &names) {
+  string joined;
+  for (const string &n : names)
+    if (!n.empty())
+      joined += (joined.empty() ? "" : ",") + n;
+  string all = sv.reads;
+  union_names(all, sv.sa_reads);
+  const size_t before = count_names(all);
+  union_names(all, joined);
+  const uint n_new = (uint)(count_names(all) - before);
+  union_names(sv.reads, joined);
+  union_names(sv.sa_reads, joined);
+  sv.w += n_new;
+  return n_new;
+}
+
+static size_t count_names(const string &names) {
+  unordered_set<string> u;
+  size_t b = 0;
+  while (b < names.size()) {
+    size_t e = names.find(',', b);
+    if (e == string::npos)
+      e = names.size();
+    if (e > b)
+      u.insert(names.substr(b, e - b));
+    b = e + 1;
+  }
+  return u.size();
+}
+
 // TOTAL order on calls. SV::operator< compares (chrom, s) only, so every
 // same-position call was a tie and std::sort arranged the ties according to the
 // input permutation -- which is the per-thread concatenation below, i.e. a
@@ -279,13 +344,17 @@ static bool sv_total_order(const SV &a, const SV &b) {
   // different haplotype subclusters of the same cluster: same geometry, same
   // alleles, different supporting reads. clean_dups() keeps whichever comes
   // first, so without a tie-break here the survivor was still chosen by the
-  // arrangement of the input -- observed on chr16:36094467, kept with WEIGHT=22
-  // (H1) at 64 and 16 threads and with WEIGHT=7 (H2) at 32.
+  // arrangement of the input, and the kept record (e.g. WEIGHT=22 from H1 or
+  // WEIGHT=7 from H2) changed with --threads.
   //
   // WEIGHT DESCENDING is therefore not just a tie-break, it is a choice: of two
   // records for one event, keep the better-supported one. `reads` (the list of
   // supporting read names) closes the order for good, since two genuinely
   // distinct subclusters cannot share it.
+  //
+  // The choice is not "keep one" in full: clean_dups() merges the duplicates
+  // into the first record, whose reads become the union of theirs. The order
+  // decides which record's other fields survive.
   if (a.w != b.w)
     return a.w > b.w;
   if (a.cov != b.cov)
@@ -577,10 +646,10 @@ void Caller::run() {
     // The BED/N exclusion and the germline check below apply as to every
     // clipped call.
     //
-    // A junction already represented by a call is skipped: 7 of the 9 such
-    // junctions above the gate on COLO829, and 12 of 15 on HG008, are events
-    // called from their other side, several of them as INV/DEL/DUP, where a
-    // BND would be a second record for the same event.
+    // A junction already represented by a call is skipped: most such
+    // junctions above the gate are events called from their other side,
+    // several of them as INV/DEL/DUP, where a BND would be a second record for
+    // the same event.
     if (!C.chain_junctions.empty()) {
       const uint TOL = 50;       // breakend aggregation, as the SA vote key
       const long DUP_TOL = 200;  // same event as an existing call
@@ -638,6 +707,51 @@ void Caller::run() {
       uint emitted = 0, dup = 0, low = 0;
       vector<SV> chain_svs;
       vector<pair<string, long>> ends;
+      // A chain group that matches records already there (POA
+      // calls, clipped calls, and the clipper's sub-threshold candidates) adds
+      // its reads to EVERY one of them, before and whatever the group's own
+      // gate: a junction seen through chain reads and through clips is one
+      // event, and its support is the union. The sub-threshold candidates that
+      // clear the gate with those reads are promoted after the loop. The match
+      // rule is the one of the old duplicate check (both ends within DUP_TOL).
+      vector<SV> sub_svs;
+      vector<uint> sub_eff;
+      // Ends of every record, sorted by (chrom, pos): the lookup must not scan
+      // all records for each of the ~2,000 groups (tens of thousands of
+      // sub-threshold candidates).
+      struct EndRef {
+        string chrom;
+        long pos;
+        int set; // 0 svs, 1 clipped_svs, 2 sub_svs
+        size_t idx;
+      };
+      vector<EndRef> end_index;
+      for (int t = 0; t < config->threads; ++t)
+        for (const ClipSubCand &c : clipper._p_sub[t]) {
+          sub_svs.push_back(c.sv);
+          sub_eff.push_back(c.eff_w);
+        }
+      const vector<SV> *sets[3] = {&svs, &clipped_svs, &sub_svs};
+      for (int k = 0; k < 3; ++k)
+        for (size_t i = 0; i < sets[k]->size(); ++i) {
+          ends_of((*sets[k])[i], ends);
+          for (const auto &e : ends)
+            end_index.push_back({e.first, e.second, k, i});
+        }
+      sort(end_index.begin(), end_index.end(),
+           [](const EndRef &a, const EndRef &b) {
+             if (a.chrom != b.chrom)
+               return a.chrom < b.chrom;
+             if (a.pos != b.pos)
+               return a.pos < b.pos;
+             if (a.set != b.set)
+               return a.set < b.set;
+             return a.idx < b.idx;
+           });
+      auto record = [&](int set, size_t idx) -> SV & {
+        return set == 0 ? svs[idx] : set == 1 ? clipped_svs[idx] : sub_svs[idx];
+      };
+      uint added_reads = 0, matched_groups = 0;
       for (Agg &g : aggs) {
         sort(g.names.begin(), g.names.end());
         g.names.erase(unique(g.names.begin(), g.names.end()), g.names.end());
@@ -654,25 +768,48 @@ void Caller::run() {
                           to_string(g.names.size()) + "\t" +
                           (g.names.size() >= config->min_cluster_weight ? "1" : "0"));
         }
-        if (g.names.size() < config->min_cluster_weight) {
-          ++low;
-          continue;
-        }
         sort(g.pas.begin(), g.pas.end());
         sort(g.pbs.begin(), g.pbs.end());
         const uint pa = g.pas[g.pas.size() / 2];
         const uint pb = g.pbs[g.pbs.size() / 2];
         bool is_dup = false;
-        for (const vector<SV> *set : {&svs, &clipped_svs}) {
-          for (const SV &sv : *set) {
-            ends_of(sv, ends);
-            if (near(ends, g.ca, pa) && near(ends, g.cb, pb)) {
-              is_dup = true;
-              break;
-            }
-          }
-          if (is_dup)
-            break;
+        // every record with an end near (ca, pa) and one near (cb, pb)
+        vector<pair<int, size_t>> hits;
+        auto lo = lower_bound(end_index.begin(), end_index.end(),
+                              pair<string, long>(g.ca, (long)pa - DUP_TOL),
+                              [](const EndRef &a, const pair<string, long> &k) {
+                                return a.chrom != k.first ? a.chrom < k.first
+                                                          : a.pos < k.second;
+                              });
+        for (auto it = lo; it != end_index.end() && it->chrom == g.ca &&
+                           it->pos <= (long)pa + DUP_TOL;
+             ++it) {
+          ends_of(record(it->set, it->idx), ends);
+          if (near(ends, g.ca, pa) && near(ends, g.cb, pb))
+            hits.push_back({it->set, it->idx});
+        }
+        sort(hits.begin(), hits.end());
+        hits.erase(unique(hits.begin(), hits.end()), hits.end());
+        for (const auto &h : hits) {
+          SV &sv = record(h.first, h.second);
+          const uint w_before = sv.w;
+          const uint n_new = add_chain_support(sv, g.names);
+          if (h.first == 2)
+            sub_eff[h.second] += n_new;
+          added_reads += n_new;
+          spdlog::debug("[CLIP_CHAIN][W3_ADD] {}:{} <-> {}:{} group_w={} -> "
+                        "{} {}:{} ({}) w {}->{}",
+                        g.ca, pa, g.cb, pb, g.names.size(), sv.type, sv.chrom,
+                        sv.s, h.first == 0 ? "poa" : h.first == 1 ? "clip"
+                                                                  : "sub",
+                        w_before, sv.w);
+        }
+        if (!hits.empty()) {
+          ++matched_groups;
+          is_dup = true;
+        } else if (g.names.size() < config->min_cluster_weight) {
+          ++low;
+          continue;
         }
         if (is_dup) {
           ++dup;
@@ -701,6 +838,82 @@ void Caller::run() {
       spdlog::info("[CLIP_CHAIN] {} junction groups: {} emitted, {} already "
                    "called, {} below min_cluster_weight",
                    aggs.size(), emitted, dup, low);
+      // Promote the sub-threshold candidates the chain reads lifted over the
+      // gate, on both weights the clipper gates on. A candidate that is
+      // already a record (a POA or clipped call of the same type whose two
+      // ends match the candidate's two ends one to one, within DUP_TOL) is
+      // not promoted: the chain group gave its reads to that record too, and
+      // promoting the candidate would write the same event twice. One to
+      // one, because a short event can have both ends near ONE end of a
+      // longer record (a small INV at the start of a large one), and that is
+      // a different event. Same rule against the candidates already promoted.
+      vector<pair<string, long>> sends, pends;
+      string sub_type;
+      vector<size_t> promoted_idx;
+      auto close =[&](const pair<string, long> &a,
+                       const pair<string, long> &b) {
+        return a.first == b.first && labs(a.second - b.second) <= DUP_TOL;
+      };
+      auto same_event = [&](const SV &rec, const vector<pair<string, long>> &r) {
+        if (rec.type != sub_type || r.size() < 2)
+          return false;
+        return (close(r[0], sends[0]) && close(r[1], sends[1])) ||
+               (close(r[0], sends[1]) && close(r[1], sends[0]));
+      };
+      auto represented = [&](const SV &sub) {
+        ends_of(sub, sends);
+        if (sends.size() < 2)
+          return false;
+        sub_type = sub.type;
+        const string &c0 = sends[0].first;
+        const long p0 = sends[0].second;
+        auto lo = lower_bound(end_index.begin(), end_index.end(),
+                              pair<string, long>(c0, p0 - DUP_TOL),
+                              [](const EndRef &a, const pair<string, long> &k) {
+                                return a.chrom != k.first ? a.chrom < k.first
+                                                          : a.pos < k.second;
+                              });
+        for (auto it = lo; it != end_index.end() && it->chrom == c0 &&
+                           it->pos <= p0 + DUP_TOL;
+             ++it) {
+          if (it->set == 2)
+            continue;
+          const SV &rec = record(it->set, it->idx);
+          ends_of(rec, ends);
+          if (same_event(rec, ends))
+            return true;
+        }
+        for (size_t k : promoted_idx) {
+          ends_of(sub_svs[k], pends);
+          if (same_event(sub_svs[k], pends))
+            return true;
+        }
+        return false;
+      };
+      uint promoted = 0, already = 0;
+      for (size_t i = 0; i < sub_svs.size(); ++i) {
+        SV &sv = sub_svs[i];
+        if (sv.w < config->min_cluster_weight ||
+            sub_eff[i] < config->min_cluster_weight)
+          continue;
+        if (represented(sv)) {
+          ++already;
+          spdlog::debug("[CLIP_CHAIN][W3_ALREADY] {} {}:{} w={} eff_w={}",
+                        sv.type, sv.chrom, sv.s, sv.w, sub_eff[i]);
+          continue;
+        }
+        promoted_idx.push_back(i);
+        sv.prov = "w3lift|" + sv.prov + "|w=" + to_string(sv.w);
+        spdlog::debug("[CLIP_CHAIN][W3_PROMOTE] {} {}:{} w={} eff_w={}",
+                      sv.type, sv.chrom, sv.s, sv.w, sub_eff[i]);
+        clipped_svs.push_back(sv);
+        ++promoted;
+      }
+      spdlog::info("[CLIP_CHAIN][SUPPORT] {} groups matched existing records or "
+                   "candidates, {} reads added; {} of {} sub-threshold "
+                   "candidates promoted ({} over the gate already called)",
+                   matched_groups, added_reads, promoted, sub_svs.size(),
+                   already);
     }
     // Deduplicate clipped SVs by reciprocal overlap (RO >= 0.9).
     // Left-clip and right-clip SA paths independently call the same large
@@ -719,10 +932,18 @@ void Caller::run() {
         int isect = max(0, min(a.s + la, b.s + lb) - max(a.s, b.s));
         double ro = (double)isect / max(la, lb);
         if (ro >= 0.9) {
+          // The survivor also takes the suppressed copy's
+          // reads (union), so the two sides of a junction emitted by the two
+          // clip loops end in one record with both read sets. WEIGHT stays
+          // the survivor's: equal copies of one pooled event carry the same.
           if (b.w > a.w) {
+            union_names(clipped_svs[j].reads, a.reads);
+            union_names(clipped_svs[j].sa_reads, a.sa_reads);
             suppressed[i] = true;
             break;
           } else {
+            union_names(clipped_svs[i].reads, b.reads);
+            union_names(clipped_svs[i].sa_reads, b.sa_reads);
             suppressed[j] = true;
           }
         }
@@ -764,23 +985,22 @@ void Caller::run() {
     // A short fragment copied from a third locus and spliced into a junction is
     // reported by the POA path as a plain DELETION of the replaced segment: the
     // fragment is too short to survive into the consensus, so what is left is the
-    // loss of the host sequence. COLO829 truthset_19/20 is the case -- 122 bp of
-    // chr6 in place of 4549 bp of chr15, called as DEL chr15:23467472 len 4545.
+    // loss of the host sequence (e.g. ~120 bp of another chromosome in place of
+    // ~4.5 kb, called as a ~4.5 kb DEL).
     //
     // The reads know better: a handful of them split across the fragment and
     // carry it as an SA. One SA segment is enough, because the fragment's two
     // ENDS are the two breakends of the event.
     //
     // THE HARD PART IS NOT FINDING A FRAGMENT, IT IS PICKING THE RIGHT ONE.
-    // At the truthset_19/20 deletion the strongest cross-contig group is NOT the
-    // right one: chr20:38645824 (201 bp) shows up from both breakpoints with more
-    // reads than chr6:138452922 (124 bp), because 20 kb reads crossing the
-    // NEIGHBOURING templated insertion (truthset_52/53, 5-30 kb away) reach into
-    // these windows. Both fragments are real; only one belongs to this deletion.
-    // Counting cannot separate them. What separates them is that the chr20
-    // fragment is ALREADY ACCOUNTED FOR by two emitted breakends, and the chr6
-    // one by nothing: evidence that already has an owner must not be
-    // re-attributed.
+    // The strongest cross-contig group can be the wrong one: when a
+    // NEIGHBOURING templated insertion sits 5-30 kb away, 20 kb reads crossing
+    // it reach into these windows, and its fragment can show up from both
+    // breakpoints with more reads than the fragment of this deletion. Both
+    // fragments are real; only one belongs to this deletion. Counting cannot
+    // separate them. What separates them is that the neighbour's fragment is
+    // ALREADY ACCOUNTED FOR by two emitted breakends, and this one by nothing:
+    // evidence that already has an owner must not be re-attributed.
     if (!config->bam.empty()) {
       samFile *bam = hts_open(config->bam.c_str(), "r");
       hts_idx_t *idx = bam ? sam_index_load(bam, config->bam.c_str()) : nullptr;
@@ -863,7 +1083,7 @@ void Caller::run() {
             continue;
           }
           // The fragment spans [pos, pos+block). Which end joins which side
-          // depends on its orientation. Inverted (the COLO829 case), the read
+          // depends on its orientation. Inverted, the read
           // walks it backwards: the deletion START joins its FAR end and the
           // deletion END its near end (pos). Same strand, it is walked forwards:
           // the START joins pos and the END the far end. Pinning far/pos
@@ -877,8 +1097,8 @@ void Caller::run() {
           // same_strand ? "[" : "]", a LEFT clip (the deletion end) takes
           // same_strand ? "]" : "[". Emitting the same bracket on both sides
           // makes one of the two breakends unmatchable, because truvari
-          // requires position AND direction to agree -- exactly how
-          // truthset_19 was missed while truthset_20 matched.
+          // requires position AND direction to agree: one side of the event
+          // matched and the other was missed.
           const bool same_strand = !f.reverse;
           const string brk_s = same_strand ? "[" : "]"; // deletion start
           const string brk_e = same_strand ? "]" : "["; // deletion end
@@ -1044,10 +1264,9 @@ char mate_br(const Breakend &b) { return b.left ? '[' : ']'; }
 
 // Two breakends are the two sides of one junction when each names the other's
 // locus within `tol` AND their orientations are the complementary pair. The
-// orientation test is not a nicety: two junctions a few bp apart (a balanced
-// rearrangement, HG008 chr5:20023771/20023781 <-> chr5:155777975/155777978) are
-// within any positional tolerance of each other, and pairing on position alone
-// crossed them.
+// orientation test is not a nicety: the two junctions of a balanced
+// rearrangement can be a few bp apart on both sides, within any positional
+// tolerance of each other, and pairing on position alone crossed them.
 static bool bnd_mates(const SV &a, const Breakend &ba, const SV &b,
                       const Breakend &bb, long tol, long &dist) {
   if (ba.mchrom != b.chrom || bb.mchrom != a.chrom)
@@ -1294,7 +1513,7 @@ vector<Cluster> Caller::split_cluster_by_len(const Cluster &cluster) {
     }
     if (i == subclusters.size()) {
       spdlog::debug(
-          "[CALLER_FILTER][SPLIT_BY_LEN][NEW_SUBCLUSTER] chrom={} interval={} read={} len={} subclusters={} min_ratio={}",
+          "[CALLER_FILTER][SPLIT_BY_LEN][NEW_SUBCLUSTER] chrom={} interval={}-{} read={} len={} subclusters={} min_ratio={}",
           cluster.chrom, cluster.s, cluster.e, sr.name, sl, subclusters.size(),
           config->min_ratio);
       subclusters.push_back(Cluster(cluster.chrom, cluster.s, cluster.e,
@@ -1302,12 +1521,206 @@ vector<Cluster> Caller::split_cluster_by_len(const Cluster &cluster) {
                                     cluster.cov2));
     } else {
       spdlog::debug(
-          "[CALLER_FILTER][SPLIT_BY_LEN][ASSIGNED] chrom={} interval={} read={} len={} subcluster_index={} ratio={:.2f}",
+          "[CALLER_FILTER][SPLIT_BY_LEN][ASSIGNED] chrom={} interval={}-{} read={} len={} subcluster_index={} ratio={:.2f}",
           cluster.chrom, cluster.s, cluster.e, sr.name, sl, i, ratio);
     }
     subclusters[i].add_subread(sr);
   }
   return subclusters;
+}
+
+// Split of a cluster with reads on BOTH haplotypes.
+//
+// The default branch of split_cluster() keeps the largest length subcluster of
+// each haplotype and DROPS every untagged read that does not land in one of
+// them: a read whose length matches both haplotypes equally (the rule when the
+// two carry the same allele) or neither. A somatic event seen on both
+// haplotypes -- homozygous in a LOH region, or reads mis-phased -- is one
+// allele, so it was called from one haplotype's reads only, and not at all when
+// each haplotype alone is below min_cluster_weight (e.g. 3 HP1, 2 HP2 and 18
+// untagged reads gave WEIGHT 3).
+//
+// Here:
+// 1. length subclusters of HP1 and HP2 whose mean lengths are within min_ratio
+//    are the same allele and are merged (greedy on decreasing ratio, ties by
+//    index: a function of the cluster only, so independent of --threads);
+// 2. each untagged read joins the candidate with the best ratio >= min_ratio,
+//    ties to the lowest index (merged candidates come first);
+// 3. untagged reads matching nothing are split by length as in the one-
+//    haplotype fallback;
+// 4. of {largest merged, largest HP1-only, largest HP2-only, largest
+//    fallback}, the two largest are kept (ties in that order), so at most two
+//    subclusters leave, as split_cluster() guarantees. HP1-only (HP2-only)
+//    subclusters are not eligible when HP1 (HP2) has a merged subcluster.
+// With no merge and no unmatched untagged read this returns what the default
+// branch returns, except that an untagged read tied between HP1 and HP2 is
+// now kept (it can only tie if the two have the same mean length, i.e. if they
+// were merged in step 1).
+vector<Cluster> Caller::split_cluster_both_hp(const Cluster &cluster,
+                                              const Cluster &cluster_0,
+                                              const Cluster &cluster_1,
+                                              const Cluster &cluster_2) {
+  const vector<Cluster> sub1 = split_cluster_by_len(cluster_1);
+  const vector<Cluster> sub2 = split_cluster_by_len(cluster_2);
+  auto len_ratio = [](float a, float b) {
+    return (a <= 0 || b <= 0) ? 0.0f : min(a, b) / max(a, b);
+  };
+
+  // 1. same-allele pairs across the two haplotypes
+  struct Pair {
+    float r;
+    size_t i, j;
+  };
+  vector<Pair> pairs;
+  for (size_t i = 0; i < sub1.size(); ++i)
+    for (size_t j = 0; j < sub2.size(); ++j) {
+      const float r = len_ratio(sub1[i].get_len(), sub2[j].get_len());
+      if (r >= config->min_ratio)
+        pairs.push_back({r, i, j});
+    }
+  sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) {
+    if (a.r != b.r)
+      return a.r > b.r;
+    if (a.i != b.i)
+      return a.i < b.i;
+    return a.j < b.j;
+  });
+  enum Kind { MERGED = 0, HP1 = 1, HP2 = 2, FALLBACK = 3 };
+  static const char *kind_name[] = {"merged", "hp1", "hp2", "fallback"};
+  vector<Cluster> cands;
+  vector<int> kinds;
+  vector<bool> used1(sub1.size(), false), used2(sub2.size(), false);
+  for (const Pair &p : pairs) {
+    if (used1[p.i] || used2[p.j])
+      continue;
+    used1[p.i] = used2[p.j] = true;
+    // Spans both haplotypes: keep the region's per-haplotype coverages.
+    Cluster m(cluster.chrom, cluster.s, cluster.e, cluster.cov, cluster.cov0,
+              cluster.cov1, cluster.cov2);
+    for (const SubRead &sr : sub1[p.i].subreads)
+      m.add_subread(sr);
+    for (const SubRead &sr : sub2[p.j].subreads)
+      m.add_subread(sr);
+    spdlog::debug("[CALLER_SPLIT][W1_MERGE] chrom={} interval={}-{} hp1_idx={} "
+                  "hp1_size={} hp1_len={} hp2_idx={} hp2_size={} hp2_len={} "
+                  "ratio={:.3f}",
+                  cluster.chrom, cluster.s, cluster.e, p.i, sub1[p.i].size(),
+                  sub1[p.i].get_len(), p.j, sub2[p.j].size(),
+                  sub2[p.j].get_len(), p.r);
+    cands.push_back(m);
+    kinds.push_back(MERGED);
+  }
+  for (size_t i = 0; i < sub1.size(); ++i)
+    if (!used1[i]) {
+      cands.push_back(sub1[i]);
+      kinds.push_back(HP1);
+    }
+  for (size_t j = 0; j < sub2.size(); ++j)
+    if (!used2[j]) {
+      cands.push_back(sub2[j]);
+      kinds.push_back(HP2);
+    }
+  // A haplotype one of whose subclusters was merged is represented by the
+  // merged candidate: its other length subclusters still take the untagged
+  // reads of their length (so that those reads do not build a fallback copy of
+  // the same minor allele) but are never kept. Otherwise a minor subcluster of
+  // a merged haplotype could take the second slot and emit a second record of
+  // nearly the same allele, a few percent longer or shorter. The default
+  // branch keeps one subcluster per haplotype; so does this.
+  const bool merged1 = find(used1.begin(), used1.end(), true) != used1.end();
+  const bool merged2 = find(used2.begin(), used2.end(), true) != used2.end();
+  vector<bool> eligible(cands.size());
+  for (size_t c = 0; c < cands.size(); ++c)
+    eligible[c] = !(kinds[c] == HP1 && merged1) && !(kinds[c] == HP2 && merged2);
+
+  // 2. untagged reads
+  Cluster new_cluster(cluster.chrom, cluster.s, cluster.e, cluster.cov,
+                      cluster.cov0, -1, -1);
+  size_t n_assigned = 0;
+  for (const SubRead &sr : cluster_0.subreads) {
+    const float sl = sr.size();
+    int best = -1;
+    float best_r = -1.0f;
+    for (size_t c = 0; c < cands.size(); ++c) {
+      const float r = len_ratio(cands[c].get_len(), sl);
+      if (r >= config->min_ratio && r > best_r) {
+        best = (int)c;
+        best_r = r;
+      }
+    }
+    if (best == -1) {
+      new_cluster.add_subread(sr);
+      spdlog::debug("[CALLER_SPLIT][W1_UNASSIGNED] chrom={} interval={}-{} "
+                    "read={} len={}",
+                    cluster.chrom, cluster.s, cluster.e, sr.name, sl);
+    } else {
+      cands[best].add_subread(sr);
+      ++n_assigned;
+      spdlog::debug("[CALLER_SPLIT][W1_ASSIGNED] chrom={} interval={}-{} "
+                    "read={} len={} cand={} kind={} ratio={:.3f}",
+                    cluster.chrom, cluster.s, cluster.e, sr.name, sl, best,
+                    kind_name[kinds[best]], best_r);
+    }
+  }
+
+  // 3. untagged reads that match no haplotype subcluster
+  if (new_cluster.size() > 0) {
+    vector<Cluster> fb = split_cluster_by_len(new_cluster);
+    int i_max = -1;
+    uint v_max = 0;
+    for (size_t i = 0; i < fb.size(); ++i)
+      if (fb[i].size() > v_max) {
+        v_max = fb[i].size();
+        i_max = (int)i;
+      }
+    if (i_max != -1) {
+      cands.push_back(fb[i_max]);
+      kinds.push_back(FALLBACK);
+      eligible.push_back(true);
+    }
+  }
+
+  // 4. largest of each kind (eligible only), then the two largest overall
+  vector<int> best_of(4, -1);
+  for (size_t c = 0; c < cands.size(); ++c) {
+    if (!eligible[c])
+      continue;
+    int &b = best_of[kinds[c]];
+    if (b == -1 || cands[c].size() > cands[b].size())
+      b = (int)c;
+  }
+  vector<int> order;
+  for (int k = 0; k < 4; ++k)
+    if (best_of[k] != -1)
+      order.push_back(best_of[k]);
+  stable_sort(order.begin(), order.end(), [&](int a, int b) {
+    return cands[a].size() > cands[b].size();
+  });
+  string desc;
+  for (size_t k = 0; k < order.size(); ++k) {
+    const int c = order[k];
+    if (!desc.empty())
+      desc += ",";
+    desc += string(kind_name[kinds[c]]) + ":" + to_string(cands[c].size()) +
+            (k < 2 ? "" : "(dropped)");
+  }
+  // The two kept leave in kind order (merged, HP1, HP2, fallback), as the
+  // default branch emits HP1 before HP2.
+  if (order.size() > 2)
+    order.resize(2);
+  sort(order.begin(), order.end(),
+       [&](int a, int b) { return kinds[a] < kinds[b]; });
+  vector<Cluster> out;
+  for (int c : order)
+    out.push_back(cands[c]);
+  spdlog::debug("[CALLER_SPLIT][W1_RESULT] chrom={} interval={}-{} hap0={} "
+                "hap1={} hap2={} untagged_assigned={} untagged_unmatched={} "
+                "candidates={}",
+                cluster.chrom, cluster.s, cluster.e, cluster_0.size(),
+                cluster_1.size(), cluster_2.size(), n_assigned,
+                new_cluster.size(), desc);
+  assert(out.size() > 0 && out.size() <= 2);
+  return out;
 }
 
 // Split cluster in subclusters
@@ -1339,7 +1752,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
   cluster_2.cov0 = -1;
   cluster_2.cov1 = -1;
 
-  spdlog::debug("[CALLER_SPLIT][HAP_DISTRIBUTION] chrom={} interval={} hap0={} hap1={} hap2={}",
+  spdlog::debug("[CALLER_SPLIT][HAP_DISTRIBUTION] chrom={} interval={}-{} hap0={} hap1={} hap2={}",
                 cluster.chrom, cluster.s, cluster.e, cluster_0.size(),
                 cluster_1.size(), cluster_2.size());
 
@@ -1375,7 +1788,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
                                    to_string(subclusters[i_max2].size())
                              : "none";
     spdlog::debug(
-        "[CALLER_SPLIT][LEN_ONLY] chrom={} interval={} subclusters={} sizes={} kept1={} kept2={}",
+        "[CALLER_SPLIT][LEN_ONLY] chrom={} interval={}-{} subclusters={} sizes={} kept1={} kept2={}",
         cluster.chrom, cluster.s, cluster.e, subclusters.size(),
         subcluster_sizes, kept1_desc, kept2_desc);
     if (i_max1 != -1)
@@ -1384,6 +1797,9 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
       out_subclusters.push_back(subclusters[i_max2]);
   } else {
     int both = (cluster_1.size() > 0 ? 1 : 0) + (cluster_2.size() > 0 ? 2 : 0);
+    if (both == 3)
+      return split_cluster_both_hp(cluster, cluster_0, cluster_1, cluster_2);
+    // One haplotype only (both == 1 or 2) from here on.
     vector<Cluster> subclusters_1 = split_cluster_by_len(cluster_1);
     vector<Cluster> subclusters_2 = split_cluster_by_len(cluster_2);
     Cluster new_cluster(cluster.chrom, cluster.s, cluster.e, cluster.cov,
@@ -1420,7 +1836,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
         if (best_1 == -1) {
           new_cluster.add_subread(sr);
           spdlog::debug(
-              "[CALLER_SPLIT][UNASSIGNED_HP1_ONLY] chrom={} interval={} read={} len={} new_cluster_reads={} ratio1={:.2f}",
+              "[CALLER_SPLIT][UNASSIGNED_HP1_ONLY] chrom={} interval={}-{} read={} len={} new_cluster_reads={} ratio1={:.2f}",
               cluster.chrom, cluster.s, cluster.e, sr.name, sl,
               new_cluster.size(), best_ratio_1);
         } else {
@@ -1428,16 +1844,16 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
           ++subclusters_1[best_1].cov1;
           --new_cluster.cov0;
           spdlog::debug(
-              "[CALLER_SPLIT][ASSIGNED_HP1_ONLY] chrom={} interval={} read={} len={} hap1_subcluster={} ratio1={:.2f}",
+              "[CALLER_SPLIT][ASSIGNED_HP1_ONLY] chrom={} interval={}-{} read={} len={} hap1_subcluster={} ratio1={:.2f}",
               cluster.chrom, cluster.s, cluster.e, sr.name, sl, best_1,
               best_ratio_1);
         }
-      } else if (both == 2) {
-        assert(best_1 == -1);
+      } else {
+        assert(both == 2 && best_1 == -1);
         if (best_2 == -1) {
           new_cluster.add_subread(sr);
           spdlog::debug(
-              "[CALLER_SPLIT][UNASSIGNED_HP2_ONLY] chrom={} interval={} read={} len={} new_cluster_reads={} ratio2={:.2f}",
+              "[CALLER_SPLIT][UNASSIGNED_HP2_ONLY] chrom={} interval={}-{} read={} len={} new_cluster_reads={} ratio2={:.2f}",
               cluster.chrom, cluster.s, cluster.e, sr.name, sl,
               new_cluster.size(), best_ratio_2);
         } else {
@@ -1445,39 +1861,15 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
           ++subclusters_2[best_2].cov2;
           --new_cluster.cov0;
           spdlog::debug(
-              "[CALLER_SPLIT][ASSIGNED_HP2_ONLY] chrom={} interval={} read={} len={} hap2_subcluster={} ratio2={:.2f}",
+              "[CALLER_SPLIT][ASSIGNED_HP2_ONLY] chrom={} interval={}-{} read={} len={} hap2_subcluster={} ratio2={:.2f}",
               cluster.chrom, cluster.s, cluster.e, sr.name, sl, best_2,
               best_ratio_2);
-        }
-      } else {
-        if (best_1 != -1 && best_ratio_1 > best_ratio_2) {
-          subclusters_1[best_1].add_subread(sr);
-          ++subclusters_1[best_1].cov1;
-          --new_cluster.cov0;
-          spdlog::debug(
-              "[CALLER_SPLIT][ASSIGNED_BOTH] chrom={} interval={} read={} len={} hap1_subcluster={} ratio1={:.2f} ratio2={:.2f}",
-              cluster.chrom, cluster.s, cluster.e, sr.name, sl, best_1,
-              best_ratio_1, best_ratio_2);
-        } else if (best_2 != -1 && best_ratio_2 > best_ratio_1) {
-          subclusters_2[best_2].add_subread(sr);
-          ++subclusters_2[best_2].cov2;
-          --new_cluster.cov0;
-          spdlog::debug(
-              "[CALLER_SPLIT][ASSIGNED_BOTH] chrom={} interval={} read={} len={} hap2_subcluster={} ratio1={:.2f} ratio2={:.2f}",
-              cluster.chrom, cluster.s, cluster.e, sr.name, sl, best_2,
-              best_ratio_1, best_ratio_2);
-        } else {
-          new_cluster.add_subread(sr);
-          spdlog::debug(
-              "[CALLER_SPLIT][UNASSIGNED_BOTH] chrom={} interval={} read={} len={} new_cluster_reads={} ratio1={:.2f} ratio2={:.2f}",
-              cluster.chrom, cluster.s, cluster.e, sr.name, sl,
-              new_cluster.size(), best_ratio_1, best_ratio_2);
         }
       }
     }
 
     spdlog::debug(
-        "[CALLER_SPLIT][UNASSIGNED_SUMMARY] chrom={} interval={} both={} shared_reads={} cov0={}",
+        "[CALLER_SPLIT][UNASSIGNED_SUMMARY] chrom={} interval={}-{} both={} shared_reads={} cov0={}",
         cluster.chrom, cluster.s, cluster.e, both, new_cluster.size(),
         new_cluster.cov0);
 
@@ -1500,7 +1892,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
                                         to_string(subclusters_1[i_max].size())
                                   : "none";
     spdlog::debug(
-        "[CALLER_SPLIT][HAP1_FINAL] chrom={} interval={} hap1_subclusters={} sizes={} kept={}",
+        "[CALLER_SPLIT][HAP1_FINAL] chrom={} interval={}-{} hap1_subclusters={} sizes={} kept={}",
         cluster.chrom, cluster.s, cluster.e, subclusters_1.size(), hap1_sizes,
         hap1_kept_desc);
     if (i_max != -1)
@@ -1523,46 +1915,44 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
                                         to_string(subclusters_2[i_max].size())
                                   : "none";
     spdlog::debug(
-        "[CALLER_SPLIT][HAP2_FINAL] chrom={} interval={} hap2_subclusters={} sizes={} kept={}",
+        "[CALLER_SPLIT][HAP2_FINAL] chrom={} interval={}-{} hap2_subclusters={} sizes={} kept={}",
         cluster.chrom, cluster.s, cluster.e, subclusters_2.size(), hap2_sizes,
         hap2_kept_desc);
     if (i_max != -1)
       out_subclusters.push_back(subclusters_2[i_max]);
 
-    if (both != 3) {
-      vector<Cluster> new_subclusters = split_cluster_by_len(new_cluster);
-      string new_sizes;
-      for (const auto &sub : new_subclusters) {
-        if (!new_sizes.empty())
-          new_sizes += ",";
-        new_sizes += to_string(sub.size());
+    vector<Cluster> new_subclusters = split_cluster_by_len(new_cluster);
+    string new_sizes;
+    for (const auto &sub : new_subclusters) {
+      if (!new_sizes.empty())
+        new_sizes += ",";
+      new_sizes += to_string(sub.size());
+    }
+    spdlog::debug(
+        "[CALLER_SPLIT][UNASSIGNED_FALLBACK] chrom={} interval={}-{} both={} new_cluster_reads={} new_subclusters={} sizes={}",
+        cluster.chrom, cluster.s, cluster.e, both, new_cluster.size(),
+        new_subclusters.size(), new_sizes);
+    v_max = 0, i_max = -1;
+    for (uint i = 0; i < new_subclusters.size(); ++i) {
+      if (new_subclusters[i].size() > v_max) {
+        v_max = new_subclusters[i].size();
+        i_max = i;
       }
+    }
+    if (i_max != -1) {
+      if (both == 1)
+        new_subclusters[i_max].cov1 = -1;
+      else
+        new_subclusters[i_max].cov2 = -1;
       spdlog::debug(
-          "[CALLER_SPLIT][UNASSIGNED_FALLBACK] chrom={} interval={} both={} new_cluster_reads={} new_subclusters={} sizes={}",
-          cluster.chrom, cluster.s, cluster.e, both, new_cluster.size(),
-          new_subclusters.size(), new_sizes);
-      v_max = 0, i_max = -1;
-      for (uint i = 0; i < new_subclusters.size(); ++i) {
-        if (new_subclusters[i].size() > v_max) {
-          v_max = new_subclusters[i].size();
-          i_max = i;
-        }
-      }
-      if (i_max != -1) {
-        if (both == 1)
-          new_subclusters[i_max].cov1 = -1;
-        else
-          new_subclusters[i_max].cov2 = -1;
-        spdlog::debug(
-            "[CALLER_SPLIT][UNASSIGNED_FALLBACK_KEEP] chrom={} interval={} selected_idx={} size={}",
-            cluster.chrom, cluster.s, cluster.e, i_max,
-            new_subclusters[i_max].size());
-        out_subclusters.push_back(new_subclusters[i_max]);
-      } else {
-        spdlog::debug(
-            "[CALLER_SPLIT][UNASSIGNED_FALLBACK_DROP] chrom={} interval={} no subcluster selected from fallback",
-            cluster.chrom, cluster.s, cluster.e);
-      }
+          "[CALLER_SPLIT][UNASSIGNED_FALLBACK_KEEP] chrom={} interval={}-{} selected_idx={} size={}",
+          cluster.chrom, cluster.s, cluster.e, i_max,
+          new_subclusters[i_max].size());
+      out_subclusters.push_back(new_subclusters[i_max]);
+    } else {
+      spdlog::debug(
+          "[CALLER_SPLIT][UNASSIGNED_FALLBACK_DROP] chrom={} interval={}-{} no subcluster selected from fallback",
+          cluster.chrom, cluster.s, cluster.e);
     }
   }
 
@@ -1573,7 +1963,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
     result_sizes += to_string(sub.size());
   }
   spdlog::debug(
-      "[CALLER_SPLIT][RESULT] chrom={} interval={} final_subclusters={} sizes={}",
+      "[CALLER_SPLIT][RESULT] chrom={} interval={}-{} final_subclusters={} sizes={}",
       cluster.chrom, cluster.s, cluster.e, out_subclusters.size(), result_sizes);
 
   assert(out_subclusters.size() > 0 && out_subclusters.size() <= 2);
@@ -2055,6 +2445,17 @@ void Caller::collect_call_stats(vector<SV> &recs) {
           unordered_set<string> seen; // a read can have several alignments here
           vector<int> lens;
           int ref1 = 0, ref2 = 0;
+          // HP of a supporting read from its PRIMARY alignment in this region
+          // only. When the alignments are tagged by read name
+          // (whatshap haplotag --tag-supplementary), a supplementary carries the
+          // HP/PS of its primary, i.e. of the phase block of the OTHER breakend.
+          // Once a junction record lists the reads of both sides, the partner
+          // side's reads sit here as supplementaries only, and their HP -- for a
+          // BND, the phasing of another chromosome -- would mislead gate B's
+          // choice of homologue, and can turn a supported call into LOWPOWER.
+          // Such reads count as HP0. DEL, DUP and INV records are unaffected
+          // in practice: their region holds the primaries of both sides.
+          unordered_map<string, int> primary_hp;
           while (sam_itr_next(tbam, it, aln) > 0) {
             if (aln->core.flag & (BAM_FSECONDARY | BAM_FUNMAP))
               continue;
@@ -2071,11 +2472,12 @@ void Caller::collect_call_stats(vector<SV> &recs) {
               }
               continue;
             }
+            if (!(aln->core.flag & BAM_FSUPPLEMENTARY)) {
+              uint8_t *hp_aux = bam_aux_get(aln, "HP");
+              primary_hp[qn] = hp_aux ? bam_aux2i(hp_aux) : 0;
+            }
             if (!seen.insert(qn).second)
               continue;
-            uint8_t *hp_aux = bam_aux_get(aln, "HP");
-            int hp = hp_aux ? bam_aux2i(hp_aux) : 0;
-            ++(hp == 1 ? sv.stats.hp1 : hp == 2 ? sv.stats.hp2 : sv.stats.hp0);
             if (want == -1)
               continue; // BND/DUP/INV carry no indel to measure
             int best = 0;
@@ -2094,6 +2496,11 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             if (best > 0)
               lens.push_back(best);
           }
+          for (const string &qn : seen) {
+            auto ph = primary_hp.find(qn);
+            const int hp = ph == primary_hp.end() ? 0 : ph->second;
+            ++(hp == 1 ? sv.stats.hp1 : hp == 2 ? sv.stats.hp2 : sv.stats.hp0);
+          }
           sv.stats.n_sup = (int)seen.size();
           // Integer mean, as Severus' DR. Left unset (and VAF absent) when no
           // supporting read was found here: that is a failure to measure, and
@@ -2103,10 +2510,10 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             // A tandem duplication keeps both reference junctions (A|s and
             // e|B) on the ALT allele too: only e|s is new. So t_ref counts the
             // ALT molecules as well, R + V instead of R, and NSUP/(NSUP+t_ref)
-            // reads V/(2V+R). Take V back out. On HG008 (t05, 54 DUP TPs) this
-            // moves the median difference from svviz2's VAF from -0.20 to
-            // -0.12; DEL and BND, which have no such ambiguity, sit at +0.01
-            // and +0.03. INV does not need it: an ALT read crossing s is
+            // reads V/(2V+R). Take V back out: against svviz2's VAF this moves
+            // the median difference of DUPs from about -0.20 to -0.12, closer
+            // to DEL and BND, which have no such ambiguity (about 0). INV does
+            // not need it: an ALT read crossing s is
             // clipped there, so it is a supporting read, not a spanning one.
             const int ref = sv.type == "DUP"
                                 ? max(0, sv.stats.t_ref - sv.stats.n_sup)
@@ -2163,10 +2570,10 @@ void Caller::collect_call_stats(vector<SV> &recs) {
         // test above, but the window is centred on the BREAKPOINT and does NOT
         // span the event: `hit` above may legitimately look across sv_len,
         // because a germline deletion of the same length has its op anywhere in
-        // that range, while gate C asks whether THIS LOCUS is polymorphic. Using
-        // the spanning window flagged truthset_22, a 32.5 kb deletion, because
-        // somewhere inside those 32 kb the normal carries unrelated germline
-        // indels -- 23 reads of 64, which says nothing about its breakpoints.
+        // that range, while gate C asks whether THIS LOCUS is polymorphic. With
+        // the spanning window a large (tens of kb) deletion is flagged because
+        // somewhere inside it the normal carries unrelated germline indels,
+        // which says nothing about its breakpoints.
         if (bam_op == want && l >= (int)config->min_sv_length &&
             abs((int)rpos - sv.s) <= pwin)
           poly_hit = true;
@@ -2278,10 +2685,9 @@ void Caller::apply_gates(vector<SV> &recs) {
     // Gate A above compares LENGTHS, so it cannot fire where the normal carries
     // the locus at a different length -- which at a length-polymorphic locus is
     // the rule, not the exception. Ask a different question: what fraction of
-    // spanning normal reads carries a same-type indel AT ALL. On COLO829 every
-    // true positive sits at exactly 0.00 and eight false positives between 0.33
-    // and 1.00; see gate_poly_frac in config.hpp for the full measurement and
-    // for the one HG008 true positive this deliberately gives up.
+    // spanning normal reads carries a same-type indel AT ALL. Somatic events sit
+    // at or near 0; see gate_poly_frac in config.hpp for the threshold and what
+    // it deliberately gives up.
     if (sv.stats.n_exam > 0 && sv.stats.n_poly >= config->gate_poly_min_reads &&
         (float)sv.stats.n_poly / (float)sv.stats.n_exam >=
             config->gate_poly_frac) {
@@ -2595,7 +3001,7 @@ void Caller::pcall(const vector<Cluster> &clusters) {
 
     if (cluster.size() < config->min_cluster_weight) {
       spdlog::debug(
-          "[CALLER_FILTER][MIN_CLUSTER_WEIGHT] chrom={} interval={} reads={} threshold={}",
+          "[CALLER_FILTER][MIN_CLUSTER_WEIGHT] chrom={} interval={}-{} reads={} threshold={}",
           cluster.chrom, cluster.s, cluster.e, cluster.size(),
           config->min_cluster_weight);
 #pragma omp atomic
@@ -2630,7 +3036,7 @@ void Caller::pcall(const vector<Cluster> &clusters) {
                              "\t" + (cl.size() >= config->min_cluster_weight ? "1" : "0"));
       if (cl.size() < config->min_cluster_weight) {
         spdlog::debug(
-            "[CALLER_FILTER][MIN_CLUSTER_WEIGHT_POST_SPLIT] chrom={} interval={} subcluster_reads={} threshold={}",
+            "[CALLER_FILTER][MIN_CLUSTER_WEIGHT_POST_SPLIT] chrom={} interval={}-{} subcluster_reads={} threshold={}",
             cluster.chrom, cluster.s, cluster.e, cl.size(),
             config->min_cluster_weight);
 #pragma omp atomic
@@ -2871,6 +3277,19 @@ int Caller::count_overlapping_original_sfs(const Cluster &cluster,
 }
 
 // Clean same SV reported twice
+// Two POA records of one event (two haplotype subclusters,
+// or two clusters of the same event) become one record whose supporting reads
+// are the UNION of the two, never the sum, so that a read is counted once.
+// `keep` keeps every other field. WEIGHT, the number of supporting reads on the
+// POA path, becomes the size of the union; it never drops below keep's own
+// weight (a read can contribute two subreads to one cluster, so |reads| may be
+// below allele_w).
+static void merge_poa_support(SV &keep, const SV &other) {
+  union_names(keep.reads, other.reads);
+  union_names(keep.sa_reads, other.sa_reads);
+  keep.w = max(keep.w, (uint)count_names(keep.reads));
+}
+
 void Caller::clean_dups() {
   vector<SV> _svs;
   string last_chrom = "";
@@ -2881,6 +3300,14 @@ void Caller::clean_dups() {
     if (last_chrom != svs[i].chrom || last_pos != svs[i].s ||
         last_refall != svs[i].refall || last_altall != svs[i].altall)
       _svs.push_back(svs[i]);
+    else {
+      // sv_total_order puts the larger WEIGHT first: the kept record is it.
+      const uint w_before = _svs.back().w;
+      merge_poa_support(_svs.back(), svs[i]);
+      spdlog::debug("[CALLER_DUPS][W1_UNION] {}:{} {} w={}+{} -> {}",
+                    svs[i].chrom, svs[i].s, svs[i].type, w_before, svs[i].w,
+                    _svs.back().w);
+    }
     last_chrom = svs[i].chrom;
     last_pos = svs[i].s;
     last_refall = svs[i].refall;
@@ -2897,13 +3324,29 @@ void Caller::filter_sv_chains() {
 
   vector<SV> _svs;
   SV prev = svs[0];
+  // prev's OWN weight. Every comparison below uses it, not prev.w: the merged
+  // record's WEIGHT grows to the union of the reads, and comparing a third
+  // duplicate against that would stop chains of 3+ duplicates from merging.
+  uint prev_w0 = prev.w;
+  // Merge sv into the chain: the winner (larger own weight) carries on as prev
+  // and takes the loser's reads.
+  auto absorb = [&](const SV &sv) {
+    if (sv.w > prev_w0) {
+      SV np = sv;
+      merge_poa_support(np, prev);
+      prev = np;
+      prev_w0 = sv.w;
+    } else {
+      merge_poa_support(prev, sv);
+    }
+  };
   for (size_t i = 1; i < svs.size(); i++) {
     const SV &sv = svs[i];
     bool merged = false;
     if (sv.chrom == prev.chrom && sv.s - prev.e < 2 * sv.l &&
         prev.type == sv.type) {
       double w_r =
-          min((double)sv.w, (double)prev.w) / max((double)sv.w, (double)prev.w);
+          min((double)sv.w, (double)prev_w0) / max((double)sv.w, (double)prev_w0);
       double l_r =
           min((double)sv.l, (double)prev.l) / max((double)sv.l, (double)prev.l);
       int d = sv.s - prev.s;
@@ -2919,12 +3362,11 @@ void Caller::filter_sv_chains() {
           sim = rapidfuzz::fuzz::ratio(sv.altall, prev.altall);
         if (sim > 70) {
           spdlog::debug("[CALLER_CHAIN][MERGE] chrom={} prev_start={} prev_w={} new_start={} new_w={} type={} sim={:.1f} keep={}",
-                        sv.chrom, prev.s, prev.w, sv.s, sv.w, sv.type, sim,
-                        sv.w > prev.w ? "new" : "prev");
+                        sv.chrom, prev.s, prev_w0, sv.s, sv.w, sv.type, sim,
+                        sv.w > prev_w0 ? "new" : "prev");
           // keep the winner as prev and continue comparing — this correctly
           // handles chains of 3+ duplicates without the reset-skip bug
-          if (sv.w > prev.w)
-            prev = sv;
+          absorb(sv);
           merged = true;
         }
       }
@@ -2943,16 +3385,16 @@ void Caller::filter_sv_chains() {
       if (ov > 0 && ro >= 0.7) {
         spdlog::debug("[CALLER_CHAIN][RO_MERGE] chrom={} prev_start={} prev_w={} "
                       "new_start={} new_w={} type={} ro={:.2f} keep={}",
-                      sv.chrom, prev.s, prev.w, sv.s, sv.w, sv.type, ro,
-                      sv.w > prev.w ? "new" : "prev");
-        if (sv.w > prev.w)
-          prev = sv;
+                      sv.chrom, prev.s, prev_w0, sv.s, sv.w, sv.type, ro,
+                      sv.w > prev_w0 ? "new" : "prev");
+        absorb(sv);
         merged = true;
       }
     }
     if (!merged) {
       _svs.push_back(prev);
       prev = sv;
+      prev_w0 = sv.w;
     }
   }
   _svs.push_back(prev);

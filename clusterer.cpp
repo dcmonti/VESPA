@@ -10,11 +10,10 @@ namespace {
 // their junction to be considered (see ChainJunction). A larger gap hides a
 // piece of the read that is not aligned at all -- a fragment too short for an
 // SA, or one dropped below min_mapq -- so the two segments are not adjacent in
-// the derivative and their junction is composite. On COLO829 the real
-// junctions have gaps of 1 (truthset_43), 11 (truthset_7) and, on HG008, 20 bp
-// (SV_64, 20 inserted bases in the GT); the composite chr6:26194178 <->
-// chr3:26390426 skips the 76 bp chr6:26193813-26193888 with a 77 bp gap, which
-// at 100 was emitted and is in no callset.
+// the derivative and their junction is composite. Real junctions have gaps of
+// a few bp up to ~20 bp (inserted bases at the junction); a gap of ~80 bp hid
+// an unaligned 76 bp piece, and at a limit of 100 that composite junction was
+// emitted as a false breakend.
 constexpr uint CHAIN_MAX_QGAP = 50;
 
 struct SAEntry {

@@ -104,6 +104,8 @@ private:
 
   vector<Cluster> split_cluster_by_len(const Cluster &);
   vector<Cluster> split_cluster(const Cluster &);
+  vector<Cluster> split_cluster_both_hp(const Cluster &, const Cluster &,
+                                        const Cluster &, const Cluster &);
   vector<PoaCons> run_poa(const vector<string> &);
   // Align query to ref with the same ksw2 scoring/mode as the tumor consensus;
   // returns the CIGAR as (length, op) pairs (op: 0=M, 1=I, 2=D).

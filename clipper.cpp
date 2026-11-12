@@ -2,6 +2,7 @@
 #include "config.hpp"
 
 #include <fstream>
+#include <unordered_set>
 
 namespace {
 // Tolerance (bp) for grouping SA positions into the same vote during majority
@@ -9,11 +10,12 @@ namespace {
 // agree to within a few tens of bp; 200 bp is a generous upper bound.
 constexpr uint SA_VOTE_POS_TOL = 200;
 // Floor on a sub-threshold BND cluster's own clip support before it is
-// offered to the supplementary-alignment rescue (see ClipBndCand). On
-// COLO829 there are 86 BND clusters above the gate and 14230 below, of which
-// 13481 hold a single read: without a floor the rescue would run 14230 BAM
-// lookups and let any single-read pile-up in a repeat be promoted by seven
-// spurious partners. At 3 it considers 62 clusters genome-wide.
+// offered to the supplementary-alignment rescue (see ClipBndCand). Sub-threshold
+// BND clusters outnumber the ones above the gate by two orders of magnitude,
+// and nearly all of them hold a single read: without a floor the rescue would
+// run one BAM lookup per cluster and let any single-read pile-up in a repeat
+// be promoted by a few spurious partners. At 3 it considers a few dozen
+// clusters genome-wide.
 constexpr uint CLIP_BND_RESCUE_MIN_W = 3;
 // A clip cluster only qualifies for the rescue if the SA-carrying reads are
 // at least this fraction (expressed as a 1/N) of the whole cluster. A
@@ -21,15 +23,14 @@ constexpr uint CLIP_BND_RESCUE_MIN_W = 3;
 // position for unrelated reasons while only a few carry the breakend's SA
 // (the same hazard sa_vote_add already guards against by weighting votes with
 // sa_names rather than w): promoting one of those on partner-side evidence is
-// how the rescue would manufacture false positives. On COLO829 the two
-// rescued candidates separate cleanly on exactly this ratio -- truthset_53 has
-// nsa/w = 6/6, the one false positive 6/20.
+// how the rescue would manufacture false positives (e.g. nsa/w = 6/6 for a
+// true junction, 6/20 for such a pile-up).
 constexpr uint CLIP_BND_RESCUE_MIN_SA_FRAC_INV = 2; // nsa*2 >= w
 // A losing SA group of a clip cluster is emitted as a breakend of its own when
 // it clears min_cluster_weight on its own reads AND holds at least this share
-// (percent) of the winner's count. One BND per cluster lost truthset_7 on
-// COLO829: the chr3 cluster folds the chr3->chr12 junction (11 reads) and the
-// chr3->chr10 junction 457 bp away (21 reads) and only the latter was called.
+// (percent) of the winner's count. With one BND per cluster, a cluster that
+// folds two junctions a few hundred bp apart (to two different partner loci,
+// e.g. 11 and 21 reads) called only the stronger one.
 constexpr uint MULTI_GROUP_MIN_PCT = 30;
 
 struct SAGroup {
@@ -54,8 +55,8 @@ struct SAGroup {
   // Clip position of every voter, repeated once per SA-carrying read (the same
   // weight as `count`). The group's own breakend is the median of these: the
   // cluster key is only the seed clip, which may be a stray read that lost the
-  // vote (truthset_66 on COLO829: a 1-read chr3 clip 526 bp before the 15-read
-  // junction dictated POS).
+  // vote (e.g. a 1-read clip some 500 bp before a 15-read junction dictated
+  // POS).
   vector<int> ps;
   // Names of the SA-carrying reads that voted for this group, so that a losing
   // group emitted as its own breakend (see MULTI_GROUP_MIN_PCT) carries its own
@@ -429,6 +430,47 @@ static vector<IntervalGroup> group_by_interval(const vector<IntervalCand> &cand,
   }
   return groups;
 }
+
+// The read names of a record emitted from a clip cluster whose weight was
+// pooled with partner clusters (the other breakend of the same DUP, INV, DEL
+// or BND junction). WEIGHT is the pooled count, so READS must cover every side
+// too, or NSUP, VAF and the HP counts derived from READS would cover one side
+// only: READS / SA_READS are the union over self and every member of its
+// pooling group, each name once. WEIGHT is not touched:
+// the pool already sums the members' split-read votes, and the members are
+// read-disjoint (a read is one Clip per side, its supplementary being
+// hard-clipped), so that sum is the size of the union of the voters.
+// `members` may include self; it is skipped by identity.
+static void add_group_support(SV &sv, const Clip &self,
+                              const vector<pair<bool, uint>> &members,
+                              const vector<Clip> &lclips,
+                              const vector<Clip> &rclips) {
+  vector<string> names, sa;
+  unordered_set<string> hn, hs;
+  auto take = [&](const Clip &c) {
+    for (const string &n : c.names)
+      if (!n.empty() && hn.insert(n).second)
+        names.push_back(n);
+    for (const string &n : c.sa_names)
+      if (!n.empty() && hs.insert(n).second)
+        sa.push_back(n);
+  };
+  take(self);
+  const size_t n_self = names.size(), sa_self = sa.size();
+  for (const auto &m : members) {
+    const Clip &c = m.first ? lclips[m.second] : rclips[m.second];
+    if (&c == &self)
+      continue;
+    take(c);
+  }
+  sv.add_reads(names);
+  sv.add_sa_reads(sa);
+  if (members.size() > 1)
+    spdlog::debug("[CLIP_W4] {} {}:{} w={} members={} reads {}->{} "
+                  "sa_reads {}->{}",
+                  sv.type, sv.chrom, sv.s, sv.w, members.size(), n_self,
+                  names.size(), sa_self, sa.size());
+}
 } // namespace
 
 Clipper::Clipper(const vector<Clip> &_clips) { clips = _clips; }
@@ -785,7 +827,8 @@ void Clipper::store_vote_groups() {
 vector<Clip> Clipper::filter_tooclose_clips(
     const vector<Clip> &clips,
     unordered_map<string, interval_tree_t<int>> &vartrees,
-    unordered_map<string, interval_tree_t<int>> &calltrees) {
+    unordered_map<string, interval_tree_t<int>> &calltrees,
+    vector<Clip> *dropped) {
   vector<Clip> fclips;
   // Accounting only; the kept/dropped decision is unchanged.
   size_t drop_call = 0, drop_germline = 0;
@@ -814,6 +857,8 @@ vector<Clip> Clipper::filter_tooclose_clips(
                        hit->low(), hit->high());
       }
     }
+    if (dropped != nullptr)
+      dropped->push_back(c);
     if (near_call) {
       ++drop_call;
       reads_call += c.names.size();
@@ -873,6 +918,8 @@ void Clipper::call(int threads,
   }
   spdlog::info("Clipped SFS: {} left clips, {} right clips.", lclips.size(),
                rclips.size());
+  // Clips dropped by filter_tooclose_clips, and their clusters ("donors").
+  vector<Clip> ldropped, rdropped, ldonors, rdonors;
 #pragma omp parallel for num_threads(2) schedule(static, 1)
   for (int i = 0; i < 2; i++) {
     if (i == 0) {
@@ -882,9 +929,15 @@ void Clipper::call(int threads,
       spdlog::info("[CLIP_FILTER][RIGHT] after combine: {}", rclips.size());
       rclips = filter_lowcovered(rclips, 1);
       spdlog::info("[CLIP_FILTER][RIGHT] after filter_lowcovered(1): {}", rclips.size());
-      rclips = filter_tooclose_clips(rclips, vartrees, calltrees);
+      rclips = filter_tooclose_clips(rclips, vartrees, calltrees, &rdropped);
       spdlog::info("[CLIP_FILTER][RIGHT] after filter_tooclose_clips: {}", rclips.size());
       rclips = cluster(rclips, 1000, "R");
+      // The dropped clips are clustered on their own, so that they do not
+      // merge into (and change) the kept clusters within r = 1000 bp.
+      rdonors = cluster(rdropped, 1000, "RD");
+      sort(rdonors.begin(), rdonors.end());
+      for (Clip &c : rdonors)
+        c.donor = true;
       spdlog::info("[CLIP_FILTER][RIGHT] after cluster(1000): {}", rclips.size());
       sort(rclips.begin(), rclips.end());
     } else {
@@ -894,9 +947,13 @@ void Clipper::call(int threads,
       spdlog::info("[CLIP_FILTER][LEFT] after combine: {}", lclips.size());
       lclips = filter_lowcovered(lclips, 1);
       spdlog::info("[CLIP_FILTER][LEFT] after filter_lowcovered(1): {}", lclips.size());
-      lclips = filter_tooclose_clips(lclips, vartrees, calltrees);
+      lclips = filter_tooclose_clips(lclips, vartrees, calltrees, &ldropped);
       spdlog::info("[CLIP_FILTER][LEFT] after filter_tooclose_clips: {}", lclips.size());
       lclips = cluster(lclips, 1000, "L");
+      ldonors = cluster(ldropped, 1000, "LD");
+      sort(ldonors.begin(), ldonors.end());
+      for (Clip &c : ldonors)
+        c.donor = true;
       spdlog::info("[CLIP_FILTER][LEFT] after cluster(1000): {}", lclips.size());
       sort(lclips.begin(), lclips.end());
     }
@@ -934,6 +991,7 @@ void Clipper::call(int threads,
     store_vote_groups();
   }
   _p_svs.resize(threads);
+  _p_sub.resize(threads);
   _p_eval.assign(threads, {});
   // Aggregate clip-cluster statistics (info-level summary at the end).
   uint min_cw = Configuration::getInstance()->min_cluster_weight;
@@ -952,6 +1010,14 @@ void Clipper::call(int threads,
         lclips.size(), min_cw, l_above_thr, rclips.size(), min_cw, r_above_thr);
     return;
   }
+  // The donor clusters join the clip vectors AFTER everything that must not
+  // see them (clip dump, per-chromosome views of the paired-clip fallback,
+  // statistics), so that the pooling below can pair them by index like any
+  // cluster. Both emission loops skip them: a donor never seeds a call.
+  spdlog::info("[CLIP_DONORS] donor clusters: {} left, {} right", ldonors.size(),
+               rdonors.size());
+  lclips.insert(lclips.end(), ldonors.begin(), ldonors.end());
+  rclips.insert(rclips.end(), rdonors.begin(), rdonors.end());
   // Each clip produces at most one SV in these loops, so the number of clip
   // clusters that produced a call equals the total SVs added by the loop.
   auto total_svs = [&]() {
@@ -973,6 +1039,11 @@ void Clipper::call(int threads,
   // coordinates), collapsed by the RO>=0.9 dedup in Caller::run().
   vector<uint> lclip_pool(lclips.size(), 0);
   vector<uint> rclip_pool(rclips.size(), 0);
+  // The partner that set each pool value, as a two-member group (with
+  // self) in the same form as the INV/DEL/BND groups below. First best in loop
+  // order, so a function of the clip vectors only.
+  vector<vector<pair<bool, uint>>> ldup_mem(lclips.size()),
+      rdup_mem(rclips.size());
   {
     const uint RECIP_TOL = 2000; // breakpoint match tolerance (bp)
     // A same-chrom/same-strand clip whose geometry yields a DUP (diff<0). Sets
@@ -1002,9 +1073,21 @@ void Clipper::call(int threads,
         //             left partner == right clip-side (DUP end).
         if ((uint)abs((long long)lnear - (long long)rpart) <= RECIP_TOL &&
             (uint)abs((long long)lpart - (long long)rnear) <= RECIP_TOL) {
+          // Donors only pool with a kept cluster whose own SA support
+          // is >= CLIP_BND_RESCUE_MIN_W, so no call rests mostly on donors.
+          if (lclips[i].donor && rclips[j].donor) continue;
+          if ((lclips[i].donor && rclips[j].sa_total < CLIP_BND_RESCUE_MIN_W) ||
+              (rclips[j].donor && lclips[i].sa_total < CLIP_BND_RESCUE_MIN_W))
+            continue;
           uint pooled = lclips[i].sa_w + rclips[j].sa_w;
-          if (pooled > lclip_pool[i]) lclip_pool[i] = pooled;
-          if (pooled > rclip_pool[j]) rclip_pool[j] = pooled;
+          if (pooled > lclip_pool[i]) {
+            lclip_pool[i] = pooled;
+            ldup_mem[i] = {{true, i}, {false, j}};
+          }
+          if (pooled > rclip_pool[j]) {
+            rclip_pool[j] = pooled;
+            rdup_mem[j] = {{true, i}, {false, j}};
+          }
         }
       }
     }
@@ -1021,6 +1104,10 @@ void Clipper::call(int threads,
   vector<uint> linv_pool(lclips.size(), 0), rinv_pool(rclips.size(), 0);
   vector<uint> ldel_pool(lclips.size(), 0), rdel_pool(rclips.size(), 0);
   vector<uint> lbnd_pool(lclips.size(), 0), rbnd_pool(rclips.size(), 0);
+  // Members of the group that set each pool value.
+  vector<vector<pair<bool, uint>>> linv_mem(lclips.size()),
+      rinv_mem(rclips.size()), ldel_mem(lclips.size()), rdel_mem(rclips.size()),
+      lbnd_mem(lclips.size()), rbnd_mem(rclips.size());
   {
     const uint min_sv_len = Configuration::getInstance()->min_sv_length;
 
@@ -1079,15 +1166,42 @@ void Clipper::call(int threads,
       return cand;
     };
     auto apply_pool = [&](const vector<IntervalGroup> &gs, vector<uint> &lp,
-                          vector<uint> &rp) {
-      for (const IntervalGroup &g : gs)
+                          vector<uint> &rp,
+                          vector<vector<pair<bool, uint>>> &lm,
+                          vector<vector<pair<bool, uint>>> &rm) {
+      for (const IntervalGroup &g : gs) {
+        // A kept member takes the donors' weight only if its own SA
+        // support is >= CLIP_BND_RESCUE_MIN_W; otherwise it pools with the kept
+        // members alone. Without donors this is the plain group sum, as before.
+        uint w_kept = 0;
+        bool has_donor = false;
+        vector<pair<bool, uint>> kept;
         for (const auto &m : g.members) {
-          uint &slot = m.first ? lp[m.second] : rp[m.second];
-          if (g.w > slot) slot = g.w;
+          const Clip &c = m.first ? lclips[m.second] : rclips[m.second];
+          if (c.donor) {
+            has_donor = true;
+          } else {
+            w_kept += c.sa_w;
+            kept.push_back(m);
+          }
         }
+        for (const auto &m : g.members) {
+          const Clip &c = m.first ? lclips[m.second] : rclips[m.second];
+          if (c.donor)
+            continue; // never emitted
+          const bool full = !has_donor || c.sa_total >= CLIP_BND_RESCUE_MIN_W;
+          const uint w = full ? g.w : w_kept;
+          uint &slot = m.first ? lp[m.second] : rp[m.second];
+          if (w > slot) {
+            slot = w;
+            (m.first ? lm[m.second] : rm[m.second]) = full ? g.members : kept;
+          }
+        }
+      }
     };
 
-    apply_pool(group_by_interval(build(inv_pred), 100), linv_pool, rinv_pool);
+    apply_pool(group_by_interval(build(inv_pred), 100), linv_pool, rinv_pool,
+               linv_mem, rinv_mem);
 
     // Reciprocal BND pooling. A translocation junction surfaces as two clip
     // clusters, one per breakend, and the reads crossing it are split between
@@ -1142,17 +1256,40 @@ void Clipper::call(int threads,
       for (uint j = 0; j < rclips.size(); j++)
         if (bnd_key(rclips[j], false, key, s, e))
           cand.push_back({key, s, e, rclips[j].sa_w, false, j});
-      apply_pool(group_by_interval(cand, BND_RECIP_TOL), lbnd_pool, rbnd_pool);
+      apply_pool(group_by_interval(cand, BND_RECIP_TOL), lbnd_pool, rbnd_pool,
+                 lbnd_mem, rbnd_mem);
     }
 
     vector<IntervalGroup> del_groups = group_by_interval(build(del_pred), 500);
-    apply_pool(del_groups, ldel_pool, rdel_pool);
+    apply_pool(del_groups, ldel_pool, rdel_pool, ldel_mem, rdel_mem);
 
     // Mode B candidates: a DEL group that stays below the gate on clips alone
     // AND is short enough that minimap2 may also have emitted through-reads
     // (< 15 kbp; it does not open D ops much beyond ~10 kbp). Caller adds the
     // read-disjoint through-read count on the tumour BAM.
-    for (const IntervalGroup &g : del_groups) {
+    for (const IntervalGroup &g0 : del_groups) {
+      // Donors never seed. A group of donors only is no candidate; a
+      // mixed group keeps them only if a kept member has its own SA support
+      // >= CLIP_BND_RESCUE_MIN_W (the rule of apply_pool).
+      IntervalGroup g = g0;
+      {
+        IntervalGroup k = g0;
+        k.w = 0;
+        k.members.clear();
+        bool strong = false;
+        for (const auto &m : g0.members) {
+          const Clip &c = m.first ? lclips[m.second] : rclips[m.second];
+          if (c.donor)
+            continue;
+          k.w += c.sa_w;
+          k.members.push_back(m);
+          strong = strong || c.sa_total >= CLIP_BND_RESCUE_MIN_W;
+        }
+        if (k.members.empty())
+          continue;
+        if (!strong)
+          g = k;
+      }
       uint len = g.e - g.s;
       if (g.w >= min_cw) continue;                    // already clears on clips
       if (len < min_sv_len || len >= 15000) continue; // Mode B window
@@ -1174,6 +1311,8 @@ void Clipper::call(int threads,
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (uint i = 0; i < lclips.size(); i++) {
     const Clip &lc = lclips[i];
+    if (lc.donor)
+      continue; // Donors never seed a call
     int t = omp_get_thread_num();
     string chrom = lc.chrom;
 
@@ -1222,6 +1361,14 @@ void Clipper::call(int threads,
        // to Caller, which has the BAM and can count them on the partner locus
        // (see ClipBndCand). This has to happen BEFORE the continue below, which is
        // where such a cluster used to die unrecorded.
+       // A candidate below the gate is not dropped but emitted to _p_sub with
+       // its full record, so that Caller can add the reads of the chain
+       // junctions of the same event and gate the total (the rescue pattern of
+       // ClipBndCand, generalised). A candidate also handed to the BND rescue
+       // goes to _p_sub too: the rescue runs before the chain pass, so if it
+       // calls the breakend the promotion finds it already called. `pass` is
+       // the gate on the clip evidence alone.
+       bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
          if (as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
       lc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= lc.w) {
@@ -1243,7 +1390,7 @@ void Clipper::call(int threads,
 #pragma omp critical(prov_bnds)
            prov_bnds.push_back(bc);
          }
-         continue;
+         sub = true;
        }
        if (as_bnd) {
            // BND: cross-chrom or long-range intra-chrom translocation.
@@ -1257,7 +1404,8 @@ void Clipper::call(int threads,
            const uint pos = bnd_pos(lc, true);
            string refbase(chromosome_seqs[chrom] + pos - 1, 1);
            string alt = bnd_alt(lc, true, refbase);
-           if (bnd_w >= bnd_gate) {
+           const bool pass = !sub && bnd_w >= bnd_gate;
+           {
                SV sv = SV("BND", chrom, pos, refbase, alt, bnd_w, 0, 0, 0, true, 0);
                // The junction detail was previously dropped for BND: dq lived in the
                // Clip and never reached the record, so a composite junction -- one
@@ -1265,10 +1413,12 @@ void Clipper::call(int threads,
                // a flush one. SVINSSEQ is what makes that fragment recoverable.
                annotate_junction(sv, lc.dq, lc.ins_seq,
                                  chromosome_seqs[chrom] + lc.p);
-               sv.add_reads(lc.names);
-               sv.add_sa_reads(lc.sa_names);
+               add_group_support(sv, lc, lbnd_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-               _p_svs[t].push_back(sv);
+               if (pass)
+                 _p_svs[t].push_back(sv);
+               else // sub-threshold candidate, for Caller
+                 _p_sub[t].push_back({sv, eff_w});
            }
        } else if (lc.primary_reverse != lc.sa_reverse) {
            // INV: different strand → consume clip regardless of weight
@@ -1281,13 +1431,17 @@ void Clipper::call(int threads,
            // (identical coordinates), collapsed by the RO>=0.9 dedup in
            // Caller::run(), which also picks the higher-WEIGHT copy.
            uint inv_w = max(lc.w, linv_pool[i]);
-           if (l >= min_sv_len && inv_w >= Configuration::getInstance()->min_cluster_weight) {
+           const bool pass =
+               !sub && inv_w >= Configuration::getInstance()->min_cluster_weight;
+           if (l >= min_sv_len) {
                string refbase(chromosome_seqs[chrom] + s, 1);
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
-               sv.add_reads(lc.names);
-               sv.add_sa_reads(lc.sa_names);
+               add_group_support(sv, lc, linv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-               _p_svs[t].push_back(sv);
+               if (pass)
+                 _p_svs[t].push_back(sv);
+               else // sub-threshold candidate, for Caller
+                 _p_sub[t].push_back({sv, eff_w});
            }
        } else {
            // Same chrom, same strand: DEL, INS, DUP
@@ -1302,7 +1456,7 @@ void Clipper::call(int threads,
                // sa_ref_len). The start is lc.p, NOT the SA start: sa_pos0 only says
                // how much upstream flank the aligner put in the SA segment, and
                // min(lc.p, sa_pos0) shifted POS upstream by sa_ref_len - jump
-               // (652 bp on a 7.2 kb COLO829 DUP, past the matching tolerance).
+               // (hundreds of bp on a multi-kb DUP, past the matching tolerance).
                // That misplaced POS also blinded is_germline_breakend, which looks
                // for normal split reads around POS, and kept this call from
                // collapsing onto the right-clip copy, whose start (sa_pos0 there)
@@ -1310,13 +1464,17 @@ void Clipper::call(int threads,
                uint s = lc.p;
                string refbase(chromosome_seqs[chrom] + s, 1);
                long long jump = -diff;
-               if (jump >= min_sv_len && eff_w >= Configuration::getInstance()->min_cluster_weight) {
-                   sa_used = true;
+               const bool pass = !sub; // == eff_w >= min_cluster_weight
+               if (jump >= min_sv_len) {
+                   if (pass)
+                     sa_used = true;
                    SV sv = SV("DUP", chrom, s, refbase, "<DUP>", eff_w, 0, 0, 0, true, jump);
-                   sv.add_reads(lc.names);
-                   sv.add_sa_reads(lc.sa_names);
+                   add_group_support(sv, lc, ldup_mem[i], lclips, rclips);
                    sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-                   _p_svs[t].push_back(sv);
+                   if (pass)
+                     _p_svs[t].push_back(sv);
+                   else // sub-threshold candidate, for Caller
+                     _p_sub[t].push_back({sv, eff_w});
                }
            } else {
                // DEL or INS. The breakpoint adjacent to the junction is the SA
@@ -1339,9 +1497,9 @@ void Clipper::call(int threads,
                // Note this does NOT keep branch selection identical to the old
                // code — it cannot. dq's *value* is now correct rather than
                // mixed-provenance garbage, so events do move between the DEL,
-               // INS and NONE branches. That is the point: chr14:37,300,397
-               // was routed to INS by a bogus dQ=3038 and is a DEL(1625) once
-               // dq is computed honestly (1271).
+               // INS and NONE branches. That is the point: a bogus dQ could
+               // route a DEL to INS (e.g. dQ=3038 instead of 1271 turned a
+               // 1625 bp DEL into an INS).
                uint dQ = dq > 0 ? (uint)dq : 0u;
 
                if (dR > dQ + min_sv_len) {
@@ -1359,20 +1517,25 @@ void Clipper::call(int threads,
                    // clusters each hold part of the split-read support, only the
                    // pooled weight reflects the true evidence (see INV/DUP).
                    uint del_w = max(lc.w, ldel_pool[i]);
-                   if (l >= min_sv_len && del_w >= Configuration::getInstance()->min_cluster_weight) {
-                       sa_used = true;
+                   const bool pass =
+                       !sub && del_w >= Configuration::getInstance()->min_cluster_weight;
+                   if (l >= min_sv_len) {
+                       if (pass)
+                         sa_used = true;
                        SV sv = SV("DEL", chrom, j, refbase, "<DEL>", del_w, 0, 0, 0, true, l);
                        annotate_junction(sv, dq, lc.ins_seq,
                                          chromosome_seqs[chrom] + j);
-                       sv.add_reads(lc.names);
-                       sv.add_sa_reads(lc.sa_names);
+                       add_group_support(sv, lc, ldel_mem[i], lclips, rclips);
                        sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-                       _p_svs[t].push_back(sv);
+                       if (pass)
+                         _p_svs[t].push_back(sv);
+                       else // sub-threshold candidate, for Caller
+                         _p_sub[t].push_back({sv, eff_w});
                    }
                } else if (dQ > dR + min_sv_len) {
                    // INS: query gap exceeds reference gap
                    uint l = dQ - dR;
-                   if (l >= min_sv_len && lc.w >= Configuration::getInstance()->min_cluster_weight) {
+                   if (!sub && l >= min_sv_len && lc.w >= Configuration::getInstance()->min_cluster_weight) { // never below the gate
                        sa_used = true;
                        SV sv = SV("INS", chrom, j, refbase, "<INS>", lc.w, 0, 0, 0, true, l);
                        // Reference bases the insertion replaces: j + dR is where the
@@ -1435,6 +1598,8 @@ void Clipper::call(int threads,
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (uint i = 0; i < rclips.size(); i++) {
     const Clip &rc = rclips[i];
+    if (rc.donor)
+      continue; // Donors never seed a call
     int t = omp_get_thread_num();
     string chrom = rc.chrom;
     
@@ -1472,6 +1637,14 @@ void Clipper::call(int threads,
        // to Caller, which has the BAM and can count them on the partner locus
        // (see ClipBndCand). This has to happen BEFORE the continue below, which is
        // where such a cluster used to die unrecorded.
+       // A candidate below the gate is not dropped but emitted to _p_sub with
+       // its full record, so that Caller can add the reads of the chain
+       // junctions of the same event and gate the total (the rescue pattern of
+       // ClipBndCand, generalised). A candidate also handed to the BND rescue
+       // goes to _p_sub too: the rescue runs before the chain pass, so if it
+       // calls the breakend the promotion finds it already called. `pass` is
+       // the gate on the clip evidence alone.
+       bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
          if (as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
       rc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= rc.w) {
@@ -1493,7 +1666,7 @@ void Clipper::call(int threads,
 #pragma omp critical(prov_bnds)
            prov_bnds.push_back(bc);
          }
-         continue;
+         sub = true;
        }
        if (as_bnd) {
            // BND: cross-chrom or long-range intra-chrom translocation.
@@ -1505,7 +1678,8 @@ void Clipper::call(int threads,
            const uint pos = bnd_pos(rc, false);
            string refbase(chromosome_seqs[chrom] + pos - 1, 1);
            string alt = bnd_alt(rc, false, refbase);
-           if (bnd_w >= bnd_gate) {
+           const bool pass = !sub && bnd_w >= bnd_gate;
+           {
                SV sv = SV("BND", chrom, pos, refbase, alt, bnd_w, 0, 0, 0, true, 0);
                // The junction detail was previously dropped for BND: dq lived in the
                // Clip and never reached the record, so a composite junction -- one
@@ -1513,10 +1687,12 @@ void Clipper::call(int threads,
                // a flush one. SVINSSEQ is what makes that fragment recoverable.
                annotate_junction(sv, rc.dq, rc.ins_seq,
                                  chromosome_seqs[chrom] + rc.p);
-               sv.add_reads(rc.names);
-               sv.add_sa_reads(rc.sa_names);
+               add_group_support(sv, rc, rbnd_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-               _p_svs[t].push_back(sv);
+               if (pass)
+                 _p_svs[t].push_back(sv);
+               else // sub-threshold candidate, for Caller
+                 _p_sub[t].push_back({sv, eff_w});
            }
        } else if (rc.primary_reverse != rc.sa_reverse) {
            // INV: different strand → consume clip regardless of weight
@@ -1526,13 +1702,17 @@ void Clipper::call(int threads,
            uint l = max(rc.p, target_pos) - s;
            // Gate on the pooled weight (see left-clip loop).
            uint inv_w = max(rc.w, rinv_pool[i]);
-           if (l >= min_sv_len && inv_w >= Configuration::getInstance()->min_cluster_weight) {
+           const bool pass =
+               !sub && inv_w >= Configuration::getInstance()->min_cluster_weight;
+           if (l >= min_sv_len) {
                string refbase(chromosome_seqs[chrom] + s, 1);
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
-               sv.add_reads(rc.names);
-               sv.add_sa_reads(rc.sa_names);
+               add_group_support(sv, rc, rinv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-               _p_svs[t].push_back(sv);
+               if (pass)
+                 _p_svs[t].push_back(sv);
+               else // sub-threshold candidate, for Caller
+                 _p_sub[t].push_back({sv, eff_w});
            }
        } else {
            // Same chrom, same strand: DEL, INS, DUP
@@ -1548,13 +1728,17 @@ void Clipper::call(int threads,
            if (diff < 0) {
                // DUP
                long long jump = -diff;
-               if (jump >= min_sv_len && eff_w >= Configuration::getInstance()->min_cluster_weight) {
-                   sa_used = true;
+               const bool pass = !sub; // == eff_w >= min_cluster_weight
+               if (jump >= min_sv_len) {
+                   if (pass)
+                     sa_used = true;
                    SV sv = SV("DUP", chrom, s, refbase, "<DUP>", eff_w, 0, 0, 0, true, jump);
-                   sv.add_reads(rc.names);
-                   sv.add_sa_reads(rc.sa_names);
+                   add_group_support(sv, rc, rdup_mem[i], lclips, rclips);
                    sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-                   _p_svs[t].push_back(sv);
+                   if (pass)
+                     _p_svs[t].push_back(sv);
+                   else // sub-threshold candidate, for Caller
+                     _p_sub[t].push_back({sv, eff_w});
                }
            } else {
                // DEL or INS
@@ -1574,20 +1758,25 @@ void Clipper::call(int threads,
                    uint l = dR;
                    // Gate on the pooled weight (see left-clip loop).
                    uint del_w = max(rc.w, rdel_pool[i]);
-                   if (l >= min_sv_len && del_w >= Configuration::getInstance()->min_cluster_weight) {
-                       sa_used = true;
+                   const bool pass =
+                       !sub && del_w >= Configuration::getInstance()->min_cluster_weight;
+                   if (l >= min_sv_len) {
+                       if (pass)
+                         sa_used = true;
                        SV sv = SV("DEL", chrom, s, refbase, "<DEL>", del_w, 0, 0, 0, true, l);
                        annotate_junction(sv, dq, rc.ins_seq,
                                          chromosome_seqs[chrom] + s);
-                       sv.add_reads(rc.names);
-                       sv.add_sa_reads(rc.sa_names);
+                       add_group_support(sv, rc, rdel_mem[i], lclips, rclips);
                        sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-                       _p_svs[t].push_back(sv);
+                       if (pass)
+                         _p_svs[t].push_back(sv);
+                       else // sub-threshold candidate, for Caller
+                         _p_sub[t].push_back({sv, eff_w});
                    }
                } else if (dQ > dR + min_sv_len) {
                    // INS: query gap exceeds reference gap
                    uint l = dQ - dR;
-                   if (l >= min_sv_len && rc.w >= Configuration::getInstance()->min_cluster_weight) {
+                   if (!sub && l >= min_sv_len && rc.w >= Configuration::getInstance()->min_cluster_weight) { // never below the gate
                        sa_used = true;
                        SV sv = SV("INS", chrom, s, refbase, "<INS>", rc.w, 0, 0, 0, true, l);
                        // See the left-clip branch: s + dR is the partner breakpoint.

@@ -185,7 +185,7 @@ private:
   // Flat list of SFS clusters, in genome order. Was a map keyed on (rs, re)
   // WITHOUT the chromosome, flattened with `=`: two clusters on different
   // chromosomes with the same span collided and the later one silently erased
-  // the earlier (691 SFS lost on HG008, 515 on COLO829). The key was never read
+  // the earlier (hundreds of SFS lost per sample). The key was never read
   // downstream -- the consumer takes only the SFS vector -- so it is dropped.
   vector<vector<SFS>> _p_sfs_clusters;
 

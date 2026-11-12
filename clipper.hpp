@@ -20,6 +20,10 @@ using namespace std;
 using namespace lib_interval_tree;
 
 struct Clip {
+  // A cluster of clips dropped by filter_tooclose_clips. It may
+  // add its weight (and reads) to a pooling partner that passed the filter on
+  // its own, but never seeds a call (skipped by both emission loops).
+  bool donor = false;
   string name;
   vector<string> names;
   vector<string> sa_names;
@@ -113,13 +117,12 @@ struct Clip {
 // SUPPLEMENTARY alignment instead of a soft-clipped primary — those never
 // produce a Clip, so the clip weight systematically undercounts the junction.
 //
-// The canonical case is a short foreign fragment inserted between two loci
-// (COLO829 truthset_52/53: 201 bp of chr20 spliced between chr15:23440460 and
-// chr15:23461732). Every crossing read has three segments, and which one is
-// primary decides whether the read is visible here: 6 reads had their primary
-// at chr15:23461732 and formed the cluster, 15 more crossed the very same
-// junction with a `11587H331=` supplementary and were invisible. 6 < gate 8, so
-// a junction with 21 reads of support was dropped.
+// The canonical case is a short foreign fragment (a few hundred bp) inserted
+// between two loci. Every crossing read has three segments, and which one is
+// primary decides whether the read is visible here: e.g. 6 reads with their
+// primary at the breakend formed the cluster, while 15 more crossed the very
+// same junction as a hard-clipped supplementary (`11587H331=`) and were
+// invisible. 6 < gate 8, so a junction with 21 reads of support was dropped.
 //
 // The partner side cannot help through the existing reciprocal BND pooling:
 // a 201 bp inserted fragment is *always* a supplementary, never a primary with
@@ -128,9 +131,9 @@ struct Clip {
 // of them the primary), kept only when an SFS of the read crosses the query
 // boundary between them. Clips are extracted from primary alignments only, and
 // each primary side keeps just the SA adjacent to it, so a junction between two
-// short inserted fragments is otherwise never seen: COLO829 truthset_43 is
-// chr10:58717464-58717662 (199 bp) joined to chr12:72273112-72273294 (183 bp)
-// inside a chr3 locus, and no read has a primary alignment on either piece.
+// short inserted fragments is otherwise never seen (e.g. two ~200 bp pieces
+// from two other chromosomes joined inside a third locus: no read has a primary
+// alignment on either piece).
 // The SFS stays the somatic evidence (no SFS, no junction); the SA chain only
 // gives the geometry.
 //
@@ -182,6 +185,15 @@ struct ClipDelCand {
   string prov;          // --call-provenance: the pooled clip clusters
 };
 
+// A clip candidate below min_cluster_weight, as the full record
+// it would have been, with the eff_w it was gated on. Caller adds the reads of
+// the chain junctions of the same event and promotes it if the total clears the
+// gate (sv.w and eff_w both, as the clipper requires).
+struct ClipSubCand {
+  SV sv;
+  uint eff_w;
+};
+
 class Clipper {
 
 private:
@@ -202,7 +214,8 @@ private:
       std::unordered_map<std::string,
                          lib_interval_tree::interval_tree_t<int>> &,
       std::unordered_map<std::string,
-                         lib_interval_tree::interval_tree_t<int>> &);
+                         lib_interval_tree::interval_tree_t<int>> &,
+      vector<Clip> *dropped = nullptr); // Receives the dropped clips
   void store_clip_clusters(const vector<Clip> &lclips,
                            const vector<Clip> &rclips);
   // One line per SA vote group per clip cluster, collected inside cluster()
@@ -219,6 +232,7 @@ public:
   vector<vector<string>> _p_eval; // --call-provenance EVAL rows, per thread
   vector<ClipDelCand> prov_dels; // sub-threshold DELs for Mode B rescue
   vector<ClipBndCand> prov_bnds; // sub-threshold BNDs, rescued on the BAM
+  vector<vector<ClipSubCand>> _p_sub; // Sub-threshold candidates, per thread
 
   Clipper(const vector<Clip> &);
   void call(int threads,
