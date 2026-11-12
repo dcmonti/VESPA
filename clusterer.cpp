@@ -1,9 +1,8 @@
 #include "clusterer.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <numeric>
-
-#include "hac.hpp"
 
 namespace {
 
@@ -153,6 +152,18 @@ void Clusterer::run() {
   // 2. Cluster SFSs by proximity
   spdlog::info("Clustering {} SFSs..", extended_SFSs.size());
   cluster_by_proximity();
+  // Clipped SFSs inside a sink go too (the chain junctions stay: a junction
+  // with one end in a sink can still be a real event).
+  if (!sink_mask.empty()) {
+    const size_t before = clips.size();
+    clips.erase(remove_if(clips.begin(), clips.end(),
+                          [&](const Clip &c) {
+                            return sink_mask.contains(c.chrom, (int)c.p);
+                          }),
+                clips.end());
+    spdlog::info("[SINK] {} of {} clipped SFSs masked.", before - clips.size(),
+                 before);
+  }
   map<pair<int, int>, Cluster> _ext_clusters;
   for (const auto &cluster : _p_sfs_clusters)
     clusters.push_back(Cluster(cluster));
@@ -776,6 +787,64 @@ Clusterer::get_unique_kmers(const vector<pair<int, int>> &alpairs, const uint k,
   return last_kmer;
 }
 
+/* Sink mask: gate D (REPEATDEPTH) moved upstream of the clustering, see
+ * sink.hpp. On when the normal BAM is given and the gates are on; the factor
+ * is gate D's. */
+void Clusterer::build_sink_mask(const vector<pair<int, int>> &intervals,
+                                const vector<Hull> &hulls) {
+  sink_mask = SinkMask();
+  if (config->normal_contigs_bam.empty() || !config->gates ||
+      config->gate_depth_factor <= 0) {
+    spdlog::info("[SINK] mask of mismapping sinks off ({}).",
+                 config->normal_contigs_bam.empty() ? "no --normal-contigs-bam"
+                                                    : "gates off");
+    return;
+  }
+  const double t0 = omp_get_wtime();
+  const int ref = SinkMask::reference_depth(
+      config->normal_contigs_bam, config->threads, (int)config->min_mapq,
+      config->bed_filter);
+  if (ref <= 0) {
+    spdlog::warn("[SINK] no reference depth: mask off.");
+    return;
+  }
+  // Window centres of the dense intervals.
+  vector<pair<string, int>> centres;
+  size_t n_dense = 0;
+  for (const auto &iv : intervals) {
+    if ((size_t)(iv.second - iv.first + 1) < SINK_MIN_SFS)
+      continue;
+    ++n_dense;
+    int lo = numeric_limits<int>::max(), hi = 0;
+    for (int j = iv.first; j <= iv.second; ++j) {
+      lo = min(lo, hulls[j].s);
+      hi = max(hi, hulls[j].e);
+    }
+    const string &chrom = extended_SFSs[iv.first].chrom;
+    for (int w = lo / SINK_WIN; w <= (hi - 1) / SINK_WIN; ++w)
+      centres.emplace_back(chrom, w * SINK_WIN + SINK_WIN / 2);
+  }
+  const vector<int> depth = SinkMask::depth_at(
+      config->normal_contigs_bam, config->threads, (int)config->min_mapq,
+      centres);
+  const long limit = (long)ref * config->gate_depth_factor;
+  for (size_t k = 0; k < centres.size(); ++k)
+    if (depth[k] > limit)
+      sink_mask.add_window(centres[k].first, centres[k].second / SINK_WIN);
+
+  const auto regions = sink_mask.regions();
+  for (const auto &r : regions)
+    spdlog::info("[SINK] sink {}:{}-{}", r.first, r.second.first,
+                 r.second.second);
+  spdlog::info("[SINK] {} intervals with >= {} SFSs, {} windows of {} bp "
+               "queried; {} sink windows (normal depth > {} x {} = {}) in {} "
+               "regions, {} kb. {:.1f} s.",
+               n_dense, SINK_MIN_SFS, centres.size(), SINK_WIN,
+               sink_mask.size(), config->gate_depth_factor, ref, limit,
+               regions.size(), sink_mask.size() * SINK_WIN / 1000,
+               omp_get_wtime() - t0);
+}
+
 void Clusterer::cluster_by_proximity() {
   if (extended_SFSs.empty()) {
     spdlog::warn(
@@ -907,6 +976,8 @@ void Clusterer::cluster_by_proximity() {
                  big.second - big.first + 1);
   }
 
+  build_sink_mask(intervals, hulls);
+
   // Use a per-interval vector instead of per-thread maps to avoid
   // thread-dependent clustering results
   vector<map<pair<int, int>, vector<SFS>>> _interval_sfs_clusters(
@@ -919,19 +990,31 @@ void Clusterer::cluster_by_proximity() {
   vector<HacStats> _interval_hac(intervals.size());
   vector<double> _interval_secs(intervals.size(), 0.0);
   vector<char> _interval_mismatch(intervals.size(), 0); // --hac-check
+  vector<size_t> _interval_masked(intervals.size(), 0);  // SFSs in sinks
   const double hac_t0 = omp_get_wtime();
 #pragma omp parallel for num_threads(config->threads) schedule(dynamic, 1)
   for (size_t oi = 0; oi < by_size.size(); oi++) {
     const size_t i = by_size[oi];
     int start_j = intervals[i].first;
     int end_j = intervals[i].second;
-    int n_sfs = end_j - start_j + 1;
+
+    // The SFSs of the interval that survive the sink mask, in index order. The
+    // intervals were built on all SFSs, so an interval that touches no sink
+    // window is clustered exactly as without the mask.
+    vector<int> keep;
+    keep.reserve(end_j - start_j + 1);
+    for (int j = start_j; j <= end_j; ++j)
+      if (sink_mask.empty() ||
+          !sink_mask.overlaps(extended_SFSs[j].chrom, hulls[j].s, hulls[j].e))
+        keep.push_back(j);
+    _interval_masked[i] = (end_j - start_j + 1) - keep.size();
+    int n_sfs = keep.size();
 
     // Base case: we have 0 or 1 SFS, cluster is already done
     if (n_sfs == 0) {
       continue;
     } else if (n_sfs == 1) {
-      const SFS &sfs = extended_SFSs[start_j];
+      const SFS &sfs = extended_SFSs[keep[0]];
       _interval_sfs_clusters[i][make_pair(sfs.rs, sfs.re)].push_back(sfs);
       _interval_hac[i].n_components = 1;
       _interval_hac[i].max_comp_m = _interval_hac[i].max_comp_n = 1;
@@ -939,7 +1022,10 @@ void Clusterer::cluster_by_proximity() {
     }
 
     const double t0 = omp_get_wtime();
-    const vector<Hull> ih(hulls.begin() + start_j, hulls.begin() + end_j + 1);
+    vector<Hull> ih;
+    ih.reserve(n_sfs);
+    for (int j : keep)
+      ih.push_back(hulls[j]);
     const vector<vector<int>> cls =
         hac_fast(ih, HacOptions(), &_interval_hac[i]);
     _interval_secs[i] = omp_get_wtime() - t0;
@@ -947,19 +1033,19 @@ void Clusterer::cluster_by_proximity() {
       _interval_mismatch[i] = 1;
 
     for (const auto &cl_indices : cls) {
-      int low = extended_SFSs[start_j + cl_indices[0]].rs;
-      int high = extended_SFSs[start_j + cl_indices[0]].re;
+      int low = extended_SFSs[keep[cl_indices[0]]].rs;
+      int high = extended_SFSs[keep[cl_indices[0]]].re;
 
       for (int idx : cl_indices) {
-        low = min(low, extended_SFSs[start_j + idx].rs);
-        high = max(high, extended_SFSs[start_j + idx].re);
+        low = min(low, extended_SFSs[keep[idx]].rs);
+        high = max(high, extended_SFSs[keep[idx]].re);
       }
       if (_interval_sfs_clusters[i].count(make_pair(low, high)))
         ++_interval_span_merges[i];
 
       for (int idx : cl_indices) {
         _interval_sfs_clusters[i][make_pair(low, high)].push_back(
-            extended_SFSs[start_j + idx]);
+            extended_SFSs[keep[idx]]);
       }
     }
     size_t total_sfs = 0;
@@ -1012,6 +1098,23 @@ void Clusterer::cluster_by_proximity() {
       spdlog::info("[HAC_CHECK] {} of {} intervals differ between hac_fast and "
                    "hac_legacy.",
                    mismatches, intervals.size());
+    if (!sink_mask.empty()) {
+      size_t masked = 0, changed = 0;
+      for (size_t i = 0; i < intervals.size(); i++) {
+        if (!_interval_masked[i])
+          continue;
+        masked += _interval_masked[i];
+        ++changed;
+        spdlog::info("[SINK] interval {}:{}-{}: {} of {} SFSs masked.",
+                     extended_SFSs[intervals[i].first].chrom,
+                     extended_SFSs[intervals[i].first].rs,
+                     extended_SFSs[intervals[i].second].re, _interval_masked[i],
+                     intervals[i].second - intervals[i].first + 1);
+      }
+      spdlog::info("[SINK] {} of {} SFSs masked, in {} intervals; the other "
+                   "intervals are clustered as without the mask.",
+                   masked, extended_SFSs.size(), changed);
+    }
   }
   // Flatten, in interval (= genome) order. Every cluster is kept: the old
   // chromosome-less (rs, re) map erased a cluster whenever a later interval,

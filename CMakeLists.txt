@@ -17,7 +17,7 @@ if(DEFINED CONDAPREFIX)
 endif()
 
 project(VESPA VERSION 1.0.1)
-add_executable(vespa assembler.cpp bam.cpp caller.cpp chromosomes.cpp clipper.cpp clusterer.cpp hac.cpp config.cpp indexer.cpp ping_pong.cpp sfs.cpp smoother.cpp sv.cpp bed_filter.cpp main.cpp)
+add_executable(vespa assembler.cpp bam.cpp caller.cpp chromosomes.cpp clipper.cpp clusterer.cpp hac.cpp sink.cpp config.cpp indexer.cpp ping_pong.cpp sfs.cpp smoother.cpp sv.cpp bed_filter.cpp main.cpp)
 set_target_properties(vespa PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}")
 target_compile_options(vespa PRIVATE -Wall -Wextra)
 

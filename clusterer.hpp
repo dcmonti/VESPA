@@ -18,7 +18,9 @@
 #include "chromosomes.hpp"
 #include "clipper.hpp"
 #include "config.hpp"
+#include "hac.hpp"
 #include "sfs.hpp"
+#include "sink.hpp"
 
 using namespace std;
 
@@ -169,6 +171,9 @@ private:
                                   const uint k, const bool from_end,
                                   string chrom);
   void cluster_by_proximity();
+  void build_sink_mask(const vector<pair<int, int>> &intervals,
+                       const vector<Hull> &hulls);
+  SinkMask sink_mask;
   void fill_clusters();
   void store_clusters();
 
