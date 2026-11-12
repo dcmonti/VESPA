@@ -17,9 +17,13 @@ if(DEFINED CONDAPREFIX)
 endif()
 
 project(VESPA VERSION 1.0.1)
-add_executable(vespa assembler.cpp bam.cpp caller.cpp chromosomes.cpp clipper.cpp clusterer.cpp config.cpp indexer.cpp ping_pong.cpp sfs.cpp smoother.cpp sv.cpp bed_filter.cpp main.cpp)
+add_executable(vespa assembler.cpp bam.cpp caller.cpp chromosomes.cpp clipper.cpp clusterer.cpp hac.cpp config.cpp indexer.cpp ping_pong.cpp sfs.cpp smoother.cpp sv.cpp bed_filter.cpp main.cpp)
 set_target_properties(vespa PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_SOURCE_DIR}")
 target_compile_options(vespa PRIVATE -Wall -Wextra)
+
+# hac_fast() against hac_legacy() on synthetic intervals: make test_hac
+add_executable(test_hac EXCLUDE_FROM_ALL tests/test_hac.cpp hac.cpp)
+target_compile_options(test_hac PRIVATE -Wall -Wextra -O2)
 
 ##########################
 ### setup dependencies ###

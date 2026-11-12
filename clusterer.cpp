@@ -1,5 +1,10 @@
 #include "clusterer.hpp"
 
+#include <cassert>
+#include <numeric>
+
+#include "hac.hpp"
+
 namespace {
 
 // Max query gap (or overlap) between two consecutive supplementary segments for
@@ -867,17 +872,57 @@ void Clusterer::cluster_by_proximity() {
                 extended_SFSs[prev_i].rs, extended_SFSs.back().re, prev_i,
                 extended_SFSs.size() - 1, (extended_SFSs.size() - prev_i));
 
-  // Cluster SFS inside each interval
+  // Cluster SFS inside each interval: agglomerative clustering on the hulls of
+  // the orig_intervals, see hac.hpp for the rule and hac.cpp for why hac_fast()
+  // gives the output of the original implementation (hac_legacy()).
+  //
+  // Hull of every SFS, computed once (it used to be recomputed for every pair).
+  vector<Hull> hulls(extended_SFSs.size());
+  for (size_t j = 0; j < extended_SFSs.size(); ++j) {
+    const SFS &sfs = extended_SFSs[j];
+    assert(!sfs.orig_intervals.empty());
+    int rs = numeric_limits<int>::max();
+    int re = 0;
+    for (const auto &interval : sfs.orig_intervals) {
+      rs = min(rs, interval.first);
+      re = max(re, interval.second);
+    }
+    hulls[j] = {rs, re};
+  }
+
+  // Largest intervals first, handed out dynamically: one large interval no
+  // longer holds a thread while the static chunks behind it wait. Results are
+  // stored per interval, so the output does not depend on the schedule.
+  vector<size_t> by_size(intervals.size());
+  iota(by_size.begin(), by_size.end(), 0);
+  stable_sort(by_size.begin(), by_size.end(), [&](size_t a, size_t b) {
+    return intervals[a].second - intervals[a].first >
+           intervals[b].second - intervals[b].first;
+  });
+  if (!intervals.empty()) {
+    const auto &big = intervals[by_size[0]];
+    spdlog::info("[CLUSTERING] {} intervals. Largest: {}:{}-{}, {} SFSs.",
+                 intervals.size(), extended_SFSs[big.first].chrom,
+                 extended_SFSs[big.first].rs, extended_SFSs[big.second].re,
+                 big.second - big.first + 1);
+  }
+
   // Use a per-interval vector instead of per-thread maps to avoid
   // thread-dependent clustering results
   vector<map<pair<int, int>, vector<SFS>>> _interval_sfs_clusters(
       intervals.size());
   // Distinct HAC clusters of the same interval that share a span land on the
   // same key below and get merged. Counted, not fixed, so that the effect of
-  // the flatten fix can be measured on its own.
+  // the flatten fix can be measured on its own. Per INTERVAL, not per overlap
+  // component: clusters of two components of an interval can share a span.
   vector<size_t> _interval_span_merges(intervals.size(), 0);
-#pragma omp parallel for num_threads(config->threads) schedule(static, 1)
-  for (size_t i = 0; i < intervals.size(); i++) {
+  vector<HacStats> _interval_hac(intervals.size());
+  vector<double> _interval_secs(intervals.size(), 0.0);
+  vector<char> _interval_mismatch(intervals.size(), 0); // --hac-check
+  const double hac_t0 = omp_get_wtime();
+#pragma omp parallel for num_threads(config->threads) schedule(dynamic, 1)
+  for (size_t oi = 0; oi < by_size.size(); oi++) {
+    const size_t i = by_size[oi];
     int start_j = intervals[i].first;
     int end_j = intervals[i].second;
     int n_sfs = end_j - start_j + 1;
@@ -888,135 +933,20 @@ void Clusterer::cluster_by_proximity() {
     } else if (n_sfs == 1) {
       const SFS &sfs = extended_SFSs[start_j];
       _interval_sfs_clusters[i][make_pair(sfs.rs, sfs.re)].push_back(sfs);
+      _interval_hac[i].n_components = 1;
+      _interval_hac[i].max_comp_m = _interval_hac[i].max_comp_n = 1;
       continue;
     }
 
-    // Start with hierarchical agglomerative clustering:
-    // 1. Build a similarity distance for each sfs pair A,B in this cluster,
-    // using the formula:
-    //    1 - RO(A, B), with RO(A, B) = |[A.rs, A.re] ^ [B.rs, B.re]| /
-    //    max(A.re-A.rs, B.re-B.rs)
-    //    TODO: I'm using the original SFS coords pre extension, is it
-    //    necessary?
-    // 2. Each SFS is a cluster, iterate and merge the two most similar clusters
-    // 3. STOP criteria: when we have a big decrease in similarity.
-    //    we are using Mojena's rule: iter[k] - iter[k+1] > mu + c . sigma (mean
-    //    and std of the different iterations)
+    const double t0 = omp_get_wtime();
+    const vector<Hull> ih(hulls.begin() + start_j, hulls.begin() + end_j + 1);
+    const vector<vector<int>> cls =
+        hac_fast(ih, HacOptions(), &_interval_hac[i]);
+    _interval_secs[i] = omp_get_wtime() - t0;
+    if (config->hac_check && hac_legacy(ih) != cls)
+      _interval_mismatch[i] = 1;
 
-    // init
-    struct LocalCluster {
-      vector<int> sfs_indices;
-      bool active = true;
-    };
-    vector<LocalCluster> local_clusters(n_sfs);
-    for (int k = 0; k < n_sfs; ++k) {
-      local_clusters[k].sfs_indices.push_back(k);
-    }
-
-    // similarity distance
-    vector<vector<float>> dist(n_sfs, vector<float>(n_sfs, 0.0f));
-    for (int u = 0; u < n_sfs; ++u) {
-      for (int v = u + 1; v < n_sfs; ++v) {
-        const SFS &a = extended_SFSs[start_j + u];
-        const SFS &b = extended_SFSs[start_j + v];
-
-        int a_orig_rs = numeric_limits<int>::max();
-        int a_orig_re = 0;
-        for (const auto &interval : a.orig_intervals) {
-          a_orig_rs = min(a_orig_rs, interval.first);
-          a_orig_re = max(a_orig_re, interval.second);
-        }
-
-        int b_orig_rs = numeric_limits<int>::max();
-        int b_orig_re = 0;
-        for (const auto &interval : b.orig_intervals) {
-          b_orig_rs = min(b_orig_rs, interval.first);
-          b_orig_re = max(b_orig_re, interval.second);
-        }
-
-        int overlap =
-            max(0, min(a_orig_re, b_orig_re) - max(a_orig_rs, b_orig_rs));
-        float len_a = (float)(a_orig_re - a_orig_rs);
-        float len_b = (float)(b_orig_re - b_orig_rs);
-
-        float max_len = max(len_a, len_b);
-        float ro = (max_len > 0) ? ((float)overlap / max_len) : 0.0f;
-
-        dist[u][v] = dist[v][u] = 1.0f - ro;
-      }
-    }
-
-    // clustering with trace
-    struct MergeState {
-      float merge_distance;
-      vector<vector<int>> clusters;
-    };
-    vector<MergeState> states;
-
-    vector<vector<int>> initial_state;
-    for (int k = 0; k < n_sfs; ++k)
-      initial_state.push_back({k});
-    states.push_back({0.0f, initial_state});
-
-    int active_count = n_sfs;
-    while (active_count > 1) {
-      float min_d = 2.0f; //
-      int best_u = -1, best_v = -1;
-
-      for (int u = 0; u < n_sfs; ++u) {
-        if (!local_clusters[u].active)
-          continue;
-        for (int v = u + 1; v < n_sfs; ++v) {
-          if (!local_clusters[v].active)
-            continue;
-          if (dist[u][v] < min_d) {
-            min_d = dist[u][v];
-            best_u = u;
-            best_v = v;
-          }
-        }
-      }
-
-      if (best_u == -1 || min_d > 0.99f)
-        break;
-
-      local_clusters[best_u].sfs_indices.insert(
-          local_clusters[best_u].sfs_indices.end(),
-          local_clusters[best_v].sfs_indices.begin(),
-          local_clusters[best_v].sfs_indices.end());
-      local_clusters[best_v].active = false;
-
-      for (int k = 0; k < n_sfs; ++k) {
-        if (k != best_u && local_clusters[k].active) {
-          float new_dist = max(dist[best_u][k], dist[best_v][k]);
-          dist[best_u][k] = dist[k][best_u] = new_dist;
-        }
-      }
-      active_count--;
-
-      vector<vector<int>> current_clusters;
-      for (int k = 0; k < n_sfs; ++k) {
-        if (local_clusters[k].active) {
-          current_clusters.push_back(local_clusters[k].sfs_indices);
-        }
-      }
-      states.push_back({min_d, current_clusters});
-    }
-
-    // find max jump in similarity
-    int best_state_idx = states.size() - 1; 
-    float max_jump = -1.0f;
-
-    for (size_t s = 1; s < states.size(); ++s) {
-      float jump = states[s].merge_distance - states[s - 1].merge_distance;
-      if (jump > max_jump && states[s].merge_distance > 0.4f) {
-        max_jump = jump;
-        best_state_idx =
-            s - 1; 
-      }
-    }
-
-    for (const auto &cl_indices : states[best_state_idx].clusters) {
+    for (const auto &cl_indices : cls) {
       int low = extended_SFSs[start_j + cl_indices[0]].rs;
       int high = extended_SFSs[start_j + cl_indices[0]].re;
 
@@ -1040,6 +970,48 @@ void Clusterer::cluster_by_proximity() {
                   i, extended_SFSs[intervals[i].first].chrom,
                   intervals[i].first, intervals[i].second,
                   _interval_sfs_clusters[i].size(), total_sfs);
+  }
+  {
+    const double hac_wall = omp_get_wtime() - hac_t0;
+    size_t n_comp = 0, big_m = 0, big_n = 0, big_i = 0, slow_i = 0;
+    size_t mismatches = 0;
+    for (size_t i = 0; i < intervals.size(); i++) {
+      n_comp += _interval_hac[i].n_components;
+      if (_interval_hac[i].max_comp_m > big_m) {
+        big_m = _interval_hac[i].max_comp_m;
+        big_n = _interval_hac[i].max_comp_n;
+        big_i = i;
+      }
+      if (_interval_secs[i] > _interval_secs[slow_i])
+        slow_i = i;
+      if (_interval_mismatch[i]) {
+        ++mismatches;
+        spdlog::error("[HAC_CHECK] interval {}:{}-{} ({} SFSs): hac_fast and "
+                      "hac_legacy differ",
+                      extended_SFSs[intervals[i].first].chrom,
+                      extended_SFSs[intervals[i].first].rs,
+                      extended_SFSs[intervals[i].second].re,
+                      intervals[i].second - intervals[i].first + 1);
+      }
+    }
+    if (!intervals.empty()) {
+      spdlog::info("[CLUSTERING] HAC: {} intervals, {} overlap components. "
+                   "Largest component: {} distinct hulls, {} SFSs ({}:{}-{}). "
+                   "Wall time {:.1f} s{}, slowest interval {:.3f} s ({}:{}-{}).",
+                   intervals.size(), n_comp, big_m, big_n,
+                   extended_SFSs[intervals[big_i].first].chrom,
+                   extended_SFSs[intervals[big_i].first].rs,
+                   extended_SFSs[intervals[big_i].second].re, hac_wall,
+                   config->hac_check ? " (including --hac-check)" : "",
+                   _interval_secs[slow_i],
+                   extended_SFSs[intervals[slow_i].first].chrom,
+                   extended_SFSs[intervals[slow_i].first].rs,
+                   extended_SFSs[intervals[slow_i].second].re);
+    }
+    if (config->hac_check)
+      spdlog::info("[HAC_CHECK] {} of {} intervals differ between hac_fast and "
+                   "hac_legacy.",
+                   mismatches, intervals.size());
   }
   // Flatten, in interval (= genome) order. Every cluster is kept: the old
   // chromosome-less (rs, re) map erased a cluster whenever a later interval,

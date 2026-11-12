@@ -48,6 +48,7 @@ Configuration::Configuration()
     ("min-cluster-weight", "", cxxopts::value<int>())
     ("min-bnd-dist", "", cxxopts::value<int>()) // same-chrom opposite-strand split >= this bp -> BND (0 disables)
     ("max-cluster-dist", "", cxxopts::value<int>())
+    ("hac-check", "", cxxopts::value<bool>()->default_value("false"))
     ("accp", "", cxxopts::value<float>())
     ("germline-min-ro", "", cxxopts::value<float>())
     ("germline-min-reads", "", cxxopts::value<int>()) // read-based germline: min concordant normal reads
@@ -186,6 +187,7 @@ void Configuration::parse(int argc, char **argv) {
   }
   binary = results["binary"].as<bool>();
   clipped = results["clipped"].as<bool>();
+  hac_check = results["hac-check"].as<bool>();
   clipped_fallback = !results["no-clipped-fallback"].as<bool>();
   if (results.count("no-require-sfs-overlap") &&
       results["no-require-sfs-overlap"].as<bool>())

@@ -58,6 +58,7 @@ static const char CALL_USAGE_MESSAGE[] =
   // "      --noref                          do not report 0/0 calls\n"
   "      --min-mapq                       minimum mapping quality (default: 20)\n"
   "      --max-cluster-dist <INT>          maximum distance for clustering SFSs (default: 0, auto-computed)\n"
+  "      --hac-check                      also run the original O(n^3) clustering and report intervals that differ (debug, slow)\n"
   "      --clipped                        calls SVs from clipped SFS (EXPERIMENTAL)\n"
   "      --no-clipped-fallback            disable paired-clip fallback calls (default: false)\n"
   "      --normal-contigs-bam <FILE>      BAM of normal-tissue contigs aligned to reference for germline filtering\n"
@@ -276,6 +277,9 @@ public:
   bool merge_del_xc = true;
   int merge_del_xc_max_gap = 5000;
   int max_cluster_dist = 0; // 0 means auto-computed
+  // --hac-check: run hac_legacy() next to hac_fast() on every interval and log
+  // those where they differ. Verification only: costs the old clustering time.
+  bool hac_check = false;
 
   string bam = "";
   string sfs = "";
