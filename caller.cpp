@@ -299,6 +299,22 @@ static uint add_chain_support(SV &sv, const vector<string> &names) {
   return n_new;
 }
 
+// The reads of `d` (READS and SA_READS) join sv's, each list into its own.
+// WEIGHT grows by the reads NOT already supporting sv, so a read is counted
+// once. Returns that number.
+static uint add_record_support(SV &sv, const SV &d) {
+  string all = sv.reads;
+  union_names(all, sv.sa_reads);
+  const size_t before = count_names(all);
+  union_names(all, d.reads);
+  union_names(all, d.sa_reads);
+  const uint n_new = (uint)(count_names(all) - before);
+  union_names(sv.reads, d.reads);
+  union_names(sv.sa_reads, d.sa_reads);
+  sv.w += n_new;
+  return n_new;
+}
+
 static size_t count_names(const string &names) {
   unordered_set<string> u;
   size_t b = 0;
@@ -373,6 +389,8 @@ void Caller::run() {
 
   // load reference genome and SFS
   load_chromosomes(config->reference);
+  for (const auto &c : chromosome_seqs)
+    chrom_len[c.first] = c.second == nullptr ? 0 : (long)strlen(c.second);
 
   SFSData sfs_data = parse_sfsfile(config->sfs);
   SFSs = sfs_data.sfss;
@@ -424,6 +442,14 @@ void Caller::run() {
     svs.insert(svs.end(), _p_svs[i].begin(), _p_svs[i].end());
     alignments.insert(alignments.end(), _p_alignments[i].begin(),
                       _p_alignments[i].end());
+  }
+  if (!tandem_shifts.empty()) {
+    sort(tandem_shifts.begin(), tandem_shifts.end());
+    spdlog::info("[TANDEM_INS] {} POA insertions were tandem copies: {} written "
+                 "as DUP, {} as INS (repeat expansion); shift median {} bp, "
+                 "max {} bp",
+                 tandem_shifts.size(), n_tandem_dup, n_tandem_ins,
+                 tandem_shifts[tandem_shifts.size() / 2], tandem_shifts.back());
   }
   sort(svs.begin(), svs.end(), sv_total_order);
   clean_dups();
@@ -502,6 +528,65 @@ void Caller::run() {
     clipper.call(config->threads, vartrees, calltrees);
     for (const auto &rows : clipper._p_eval)
       _prov.insert(_prov.end(), rows.begin(), rows.end());
+    // Clips dropped next to a POA call ("donors") are often the split reads of
+    // that very event: a read either crosses a breakpoint in one alignment
+    // (POA evidence) or is split there (clip evidence). A donor record of the
+    // same type whose two ends match the call's two ends within DUP_TOL (and,
+    // for an insertion, whose length matches within min_ratio) gives the call
+    // its reads: union, WEIGHT grows by the reads not already supporting it.
+    // Every matching donor contributes, so the result does not depend on the
+    // order of either list.
+    {
+      const long DUP_TOL = 200; // as the chain-junction duplicate check
+      vector<SV> donors;
+      for (const auto &v : clipper._p_donor)
+        donors.insert(donors.end(), v.begin(), v.end());
+      sort(donors.begin(), donors.end(), sv_total_order);
+      // donors by (chrom, s), for a window lookup per call
+      vector<size_t> order(donors.size());
+      for (size_t i = 0; i < order.size(); ++i)
+        order[i] = i;
+      sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (donors[a].chrom != donors[b].chrom)
+          return donors[a].chrom < donors[b].chrom;
+        if (donors[a].s != donors[b].s)
+          return donors[a].s < donors[b].s;
+        return a < b;
+      });
+      size_t n_calls = 0, n_reads = 0;
+      for (SV &sv : svs) {
+        auto lo = lower_bound(order.begin(), order.end(), sv,
+                              [&](size_t i, const SV &k) {
+                                const SV &d = donors[i];
+                                return d.chrom != k.chrom
+                                           ? d.chrom < k.chrom
+                                           : (long)d.s < (long)k.s - DUP_TOL;
+                              });
+        uint added = 0;
+        for (auto it = lo; it != order.end(); ++it) {
+          const SV &d = donors[*it];
+          if (d.chrom != sv.chrom || (long)d.s > (long)sv.s + DUP_TOL)
+            break;
+          if (d.type != sv.type || labs((long)d.e - (long)sv.e) > DUP_TOL)
+            continue;
+          if (sv.type == "INS") {
+            const double a = abs(d.l), b = abs(sv.l);
+            if (a <= 0 || b <= 0 || min(a, b) / max(a, b) < config->min_ratio)
+              continue;
+          }
+          added += add_record_support(sv, d);
+        }
+        if (added > 0) {
+          ++n_calls;
+          n_reads += added;
+          spdlog::debug("[CLIP_DONORS][POA] {} +{} reads -> w={}", sv.idx,
+                        added, sv.w);
+        }
+      }
+      spdlog::info("[CLIP_DONORS] {} donor records; {} POA calls took {} reads "
+                   "from donors of the same event",
+                   donors.size(), n_calls, n_reads);
+    }
     int s = 0;
     for (int i = 0; i < config->threads; i++) {
       s += clipper._p_svs[i].size();
@@ -2085,6 +2170,136 @@ vector<pair<int, int>> Caller::ksw_align(const string &ref, const string &query)
   return ops;
 }
 
+// Best-scoring extension of `query` along `target`, both anchored at their
+// first base (ksw2 extension mode, the scoring of ksw_align). Returns the
+// query bases it covers; *t_len gets the target bases.
+static int ksw_ext_len(const string &target, const string &query, int *t_len) {
+  *t_len = 0;
+  const int tl = (int)target.size(), ql = (int)query.size();
+  if (tl == 0 || ql == 0)
+    return 0;
+  int gapo = 6, gape = 2, gapo2 = 26, gape2 = 1;
+  int8_t a = 1, b = -4;
+  int8_t mat[25] = {a, b, b, b, 0, b, a, b, b, 0, b, b, a,
+                    b, 0, b, b, b, a, 0, 0, 0, 0, 0, 0};
+  uint8_t *ts = (uint8_t *)malloc(tl);
+  uint8_t *qs = (uint8_t *)malloc(ql);
+  for (int i = 0; i < tl; ++i)
+    ts[i] = _char26_table[(uint8_t)target[i]];
+  for (int i = 0; i < ql; ++i)
+    qs[i] = _char26_table[(uint8_t)query[i]];
+  ksw_extz_t ez;
+  memset(&ez, 0, sizeof(ksw_extz_t));
+  ksw_extd2_sse(0, ql, qs, tl, ts, 5, mat, gapo, gape, gapo2, gape2, -1, -1, 0,
+                KSW_EZ_EXTZ_ONLY | KSW_EZ_SCORE_ONLY, &ez);
+  int q_len = 0;
+  if (ez.mqe_t >= 0 && ez.mqe >= (int)ez.max) { // the whole query extends
+    q_len = ql;
+    *t_len = ez.mqe_t + 1;
+  } else if (ez.max > 0) {
+    q_len = ez.max_q + 1;
+    *t_len = ez.max_t + 1;
+  }
+  free(ts);
+  free(qs);
+  free(ez.cigar);
+  return q_len;
+}
+
+// A tandem duplication found by the POA path as an insertion.
+//
+// When the tumour carries two copies of a segment [a, b] that the reference
+// has once, the consensus aligns to the reference with the extra copy as an
+// insertion, and the aligner places it anywhere inside [a, b]: the inserted
+// sequence S, at a point x, is then ref[x+1, b] followed by ref[a, x], a
+// rotation of the copy. The same allele written at x is a different interval
+// for every benchmark (an INS is read as [POS, POS+SVLEN]) and a second record
+// when the clipped path also calls the duplication.
+//
+// The test is by alignment, because the consensus carries small indels that
+// stop any exact comparison: S's prefix is extended along the reference right
+// of x, S's suffix (reversed) along the reference left of x. S is a copy of
+// the segment around x when the two extensions cover it, up to min_ratio (the
+// fraction that already makes two lengths the same allele). Then:
+//   - the record moves to the left end of the copy, S rotated accordingly (its
+//     bases are kept). The move is at most |S|, by construction: full
+//     left-alignment could run through a whole tandem array;
+//   - if the segment is a single copy in the reference, the record is written
+//     as the DUP it is (POS before the segment, END its last base), and keeps
+//     being measured as the insertion it was called as (measured_as_ins); if
+//     the segment is one unit of a longer tandem array (the unit next to it
+//     aligns to it, same criterion), this is a repeat expansion and stays INS.
+// Runs on the POA records after the germline and SFS-overlap checks, before
+// the clipped path, so that the clip exclusion around the record covers both
+// breakpoints of the duplication.
+void Caller::normalize_tandem_ins(SV &sv) {
+  if (sv.type != "INS" || sv.altall.size() < 2 || sv.refall.size() != 1)
+    return;
+  auto cs = chromosome_seqs.find(sv.chrom);
+  auto cl = chrom_len.find(sv.chrom);
+  if (cs == chromosome_seqs.end() || cs->second == nullptr ||
+      cl == chrom_len.end())
+    return;
+  const char *seq = cs->second;
+  const long clen = cl->second;
+  const string S = sv.altall.substr(1);
+  const long L = (long)S.size();
+  const long x = sv.s; // 1-based; the insertion follows base x
+  if (x < 1 || x > clen)
+    return;
+  // right of x: 1-based x+1.. = 0-based x..; left of x: 1-based ..x = 0-based ..x-1
+  const long rlen = min(2 * L, clen - x);
+  const long lbeg = max(0L, x - 2 * L);
+  const string right(seq + x, rlen);
+  string left(seq + lbeg, x - lbeg);
+  int t1 = 0, t2 = 0;
+  const int m1 = ksw_ext_len(right, S, &t1);
+  string rS(S.rbegin(), S.rend()), rleft(left.rbegin(), left.rend());
+  const int m2 = ksw_ext_len(rleft, rS, &t2);
+  if ((double)(m1 + m2) < config->min_ratio * L)
+    return;
+  // S = S[0, m1) (right of x) + S[m1, L) (left of x): the copy starts L - m1
+  // bases before x.
+  const long r = L - m1;
+  const long pos = x - r; // the insertion now follows base pos
+  if (pos < 1 || pos + 2 * L > clen)
+    return;
+  const string rot = S.substr(m1) + S.substr(0, m1);
+  // Is the segment ref[pos+1, pos+L] one unit of a tandem array?
+  const string seg(seq + pos, L);
+  const string next(seq + pos + L, L);
+  const long pbeg = max(0L, pos - L);
+  const string prev(seq + pbeg, pos - pbeg);
+  string rseg(seg.rbegin(), seg.rend()), rprev(prev.rbegin(), prev.rend());
+  int u1 = 0, u2 = 0;
+  const bool array = ksw_ext_len(next, seg, &u1) >= config->min_ratio * L ||
+                     ksw_ext_len(rprev, rseg, &u2) >= config->min_ratio * L;
+  const string refbase(seq + pos - 1, 1);
+  sv.s = (uint)pos;
+  sv.refall = refbase;
+  if (array) {
+    sv.altall = refbase + rot;
+    sv.e = sv.s;
+  } else {
+    sv.type = "DUP";
+    sv.altall = "<DUP>";
+    sv.e = sv.s + (int)L;
+    sv.measured_as_ins = true;
+  }
+  sv.idx = sv.type + "_" + sv.chrom + ":" + to_string(sv.s) + "-" +
+           to_string(sv.e) + "_" + to_string(abs(sv.l));
+  spdlog::debug("[TANDEM_INS] {}:{} len={} m1={} m2={} -> {} {}:{}", sv.chrom,
+                x, L, m1, m2, array ? "INS" : "DUP", sv.chrom, sv.s);
+#pragma omp critical(tandem_log)
+  {
+    if (array)
+      ++n_tandem_ins;
+    else
+      ++n_tandem_dup;
+    tandem_shifts.push_back(r);
+  }
+}
+
 // Re-align a single normal read's window around sv with ksw_align and report
 // whether it carries an indel of sv's type with concordant size. This defeats the
 // minimap2-vs-ksw2 gap-placement mismatch that lets fragmented repeat calls evade
@@ -2414,9 +2629,12 @@ void Caller::collect_call_stats(vector<SV> &recs) {
   const int fwin = max(win, pwin);
 
   for (SV &sv : recs) {
-    const int want = (sv.type == "INS")   ? BAM_CINS
-                     : (sv.type == "DEL") ? BAM_CDEL
-                                          : -1;
+    // A tandem duplication written as DUP by normalize_tandem_ins is measured
+    // as the insertion it was called as (one breakpoint, CIGAR I evidence).
+    const string mtype = sv.measured_as_ins ? string("INS") : sv.type;
+    const int want = (mtype == "INS")   ? BAM_CINS
+                     : (mtype == "DEL") ? BAM_CDEL
+                                        : -1;
     const int sv_len = abs(sv.l);
     const string region = sv.chrom + ":" + to_string(max(0, sv.s - fwin)) + "-" +
                           to_string(sv.s + sv_len + fwin);
@@ -2433,8 +2651,8 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     // undercount, or exceed 1. Events with two breakpoints on this record
     // (DEL/DUP/INV) average the two counts, as Severus does; INS and BND have
     // one. The criteria are those of n_exam on the normal side.
-    const bool two_bp = sv_len > 0 && (sv.type == "DEL" || sv.type == "DUP" ||
-                                       sv.type == "INV");
+    const bool two_bp = sv_len > 0 && (mtype == "DEL" || mtype == "DUP" ||
+                                       mtype == "INV");
     const int bp2 = sv.s + sv_len;
     if (tbam && tidx && thdr) {
       unordered_set<string> want_names;
@@ -2515,7 +2733,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             // to DEL and BND, which have no such ambiguity (about 0). INV does
             // not need it: an ALT read crossing s is
             // clipped there, so it is a supporting read, not a spanning one.
-            const int ref = sv.type == "DUP"
+            const int ref = mtype == "DUP"
                                 ? max(0, sv.stats.t_ref - sv.stats.n_sup)
                                 : sv.stats.t_ref;
             sv.stats.vaf =
@@ -2539,7 +2757,8 @@ void Caller::collect_call_stats(vector<SV> &recs) {
                                    region.c_str());
     if (!it)
       continue;
-    int spanning = 0, lowq = 0, conc = 0, poly = 0, nhp[3] = {0, 0, 0};
+    int spanning = 0, lowq = 0, conc = 0, poly = 0, pclip = 0,
+        nhp[3] = {0, 0, 0};
     vector<int> seen_lens;
     while (sam_itr_next(_p_normal_bam[0], it, aln) > 0) {
       if (aln->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP))
@@ -2549,8 +2768,31 @@ void Caller::collect_call_stats(vector<SV> &recs) {
                 // in repeats it can hide the germline evidence itself
         continue;
       }
-      if (aln->core.pos > sv.s || (int)(bam_endpos(aln) - 1) < sv.s)
+      // Gate C, clipped evidence: a soft clip of at least min_sv_length whose
+      // clipped end lies within pwin of the breakpoint. Gate C asks whether the
+      // locus is polymorphic in the normal, and a read carrying another allele
+      // of it is often clipped there rather than aligned through it (a long
+      // insertion, or one whose sequence maps elsewhere): counting CIGAR ops of
+      // spanning reads alone misses it. Types gate C covers only (want != -1).
+      bool clip_poly = false;
+      if (want != -1 && aln->core.n_cigar > 0) {
+        const uint32_t *cg = bam_get_cigar(aln);
+        const int nc = aln->core.n_cigar;
+        const int minl = (int)config->min_sv_length;
+        if (bam_cigar_op(cg[0]) == BAM_CSOFT_CLIP &&
+            (int)bam_cigar_oplen(cg[0]) >= minl &&
+            abs((int)aln->core.pos - sv.s) <= pwin)
+          clip_poly = true;
+        if (bam_cigar_op(cg[nc - 1]) == BAM_CSOFT_CLIP &&
+            (int)bam_cigar_oplen(cg[nc - 1]) >= minl &&
+            abs((int)bam_endpos(aln) - sv.s) <= pwin)
+          clip_poly = true;
+      }
+      if (aln->core.pos > sv.s || (int)(bam_endpos(aln) - 1) < sv.s) {
+        if (clip_poly)
+          ++pclip;
         continue; // must span the breakpoint to carry the event
+      }
       ++spanning;
       // Counted for every spanning read, not just the concordant ones: what
       // this answers is how much of each haplotype we sampled, which is what
@@ -2596,11 +2838,12 @@ void Caller::collect_call_stats(vector<SV> &recs) {
       }
       if (hit)
         ++conc;
-      if (poly_hit)
+      if (poly_hit || clip_poly)
         ++poly;
     }
     hts_itr_destroy(it);
     sv.stats.n_exam = spanning;
+    sv.stats.n_pclip = pclip;
     sv.stats.n_lowq = lowq;
     sv.stats.n_conc = conc;
     sv.stats.n_poly = poly;
@@ -2688,21 +2931,24 @@ void Caller::apply_gates(vector<SV> &recs) {
     // spanning normal reads carries a same-type indel AT ALL. Somatic events sit
     // at or near 0; see gate_poly_frac in config.hpp for the threshold and what
     // it deliberately gives up.
-    if (sv.stats.n_exam > 0 && sv.stats.n_poly >= config->gate_poly_min_reads &&
-        (float)sv.stats.n_poly / (float)sv.stats.n_exam >=
-            config->gate_poly_frac) {
+    // Normal reads clipped at the breakpoint (n_pclip) are examined and
+    // polymorphic: see CallStats::n_pclip.
+    const int c_exam = sv.stats.n_exam + max(0, sv.stats.n_pclip);
+    const int c_poly = sv.stats.n_poly + max(0, sv.stats.n_pclip);
+    if (c_exam > 0 && c_poly >= config->gate_poly_min_reads &&
+        (float)c_poly / (float)c_exam >= config->gate_poly_frac) {
       sv.filter = "POLYNORMAL";
       ++n_poly_g;
-      spdlog::debug("[GATE_C][POLYNORMAL] {} poly={}/{} = {:.2f} (>= {:.2f})",
-                    sv.idx, sv.stats.n_poly, sv.stats.n_exam,
-                    (float)sv.stats.n_poly / (float)sv.stats.n_exam,
-                    config->gate_poly_frac);
+      spdlog::debug("[GATE_C][POLYNORMAL] {} poly={}/{} (clipped {}) = {:.2f} "
+                    "(>= {:.2f})",
+                    sv.idx, c_poly, c_exam, sv.stats.n_pclip,
+                    (float)c_poly / (float)c_exam, config->gate_poly_frac);
       continue;
     }
     // ---- gate D: mismapping sink -------------------------------------------
     // Where the normal piles up hundreds of times its usual depth, gate C is
-    // diluted into silence (263 germline reads out of 25568 spanning reads read
-    // as 0.01) and no call at that locus is trustworthy anyway. Distinct FILTER
+    // diluted into silence (hundreds of germline reads out of tens of thousands
+    // of spanning reads read as 0.01) and no call at that locus is trustworthy anyway. Distinct FILTER
     // from GERMLINE on purpose: this says the locus is not callable, not that
     // the normal carries the allele.
     if (depth_ref > 0 && sv.stats.n_exam > depth_ref * config->gate_depth_factor) {
@@ -3221,7 +3467,9 @@ void Caller::pcall(const vector<Cluster> &clusters) {
               std::make_tuple(sv.chrom, sv.s, sv.s + abs(sv.l)));
           continue;
         }
-        _p_svs[t].push_back(sv);
+        SV out = sv;
+        normalize_tandem_ins(out);
+        _p_svs[t].push_back(out);
       }
       free(ts);
       free(qs);
@@ -3554,7 +3802,10 @@ void Caller::print_vcf_header() {
   cout << "##INFO=<ID=NPOLY,Number=1,Type=Integer,Description=\"Spanning "
           "normal reads carrying a same-type indel >= min_sv_length anywhere in "
           "the window, with no length comparison against this call. NPOLY/NEXAM "
-          "is what gate C thresholds.\">" << endl;
+          "is what gate C thresholds (with NPCLIP).\">" << endl;
+  cout << "##INFO=<ID=NPCLIP,Number=1,Type=Integer,Description=\"Normal reads "
+          "soft-clipped (>= min_sv_length) at the breakpoint that do not span it. "
+          "Gate C: (NPOLY+NPCLIP)/(NEXAM+NPCLIP)\">" << endl;
   cout << "##INFO=<ID=NLENS,Number=.,Type=Integer,Description=\"Lengths of "
           "same-type indels seen in normal reads near the breakpoint\">"
        << endl;

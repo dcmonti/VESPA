@@ -62,6 +62,13 @@ struct CallStats {
   // the normal carry THIS allele". At a VNTR the two diverge -- the normal holds
   // the locus at a different length, so gate A sees nothing.
   int n_poly = -1;
+  // Normal reads soft-clipped (>= min_sv_length) at the breakpoint that do NOT
+  // span it. A read that carries a different allele of a polymorphic locus is
+  // often clipped there instead of aligned through it (a long insertion, or one
+  // whose sequence maps elsewhere), so gate C counts these as both examined and
+  // polymorphic: (n_poly + n_pclip) / (n_exam + n_pclip). Clipped reads that do
+  // span the breakpoint are already in n_exam and count in n_poly.
+  int n_pclip = -1;
 };
 
 class SV {
@@ -130,6 +137,10 @@ public:
   // This BND was not observed: pair_bnd_mates() built it as the other side of a
   // junction seen from one breakend only (INFO flag MATEINFERRED).
   bool mate_inferred = false;
+  // A tandem duplication found by the POA path as an insertion and written as
+  // DUP (Caller::normalize_tandem_ins). Its evidence is the insertion it was
+  // called as: collect_call_stats measures it as an INS of length l at s.
+  bool measured_as_ins = false;
   CallStats stats;
   // VCF FILTER. "PASS" unless a post-call gate demoted it: a flagged record is
   // still written, so the full file stays the ALL callset and `bcftools view -f

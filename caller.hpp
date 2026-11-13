@@ -94,6 +94,12 @@ private:
   vector<Consensus> alignments;
 
   void pcall(const vector<Cluster> &);
+  // Reference length of each chromosome, filled once after loading.
+  unordered_map<string, long> chrom_len;
+  void normalize_tandem_ins(SV &sv);
+  // normalize_tandem_ins counters, summed under a critical section
+  size_t n_tandem_dup = 0, n_tandem_ins = 0;
+  vector<long> tandem_shifts;
   void clean_dups();
   void filter_sv_chains();
   void write_vcf();

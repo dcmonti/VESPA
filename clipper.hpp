@@ -233,6 +233,10 @@ public:
   vector<ClipDelCand> prov_dels; // sub-threshold DELs for Mode B rescue
   vector<ClipBndCand> prov_bnds; // sub-threshold BNDs, rescued on the BAM
   vector<vector<ClipSubCand>> _p_sub; // Sub-threshold candidates, per thread
+  // Records of the donor clusters (clips dropped next to a call), whatever
+  // their weight, per thread. They are never calls: Caller gives their reads to
+  // the POA record of the same event, if there is one.
+  vector<vector<SV>> _p_donor;
 
   Clipper(const vector<Clip> &);
   void call(int threads,

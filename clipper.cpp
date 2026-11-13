@@ -992,6 +992,7 @@ void Clipper::call(int threads,
   }
   _p_svs.resize(threads);
   _p_sub.resize(threads);
+  _p_donor.resize(threads);
   _p_eval.assign(threads, {});
   // Aggregate clip-cluster statistics (info-level summary at the end).
   uint min_cw = Configuration::getInstance()->min_cluster_weight;
@@ -1311,8 +1312,9 @@ void Clipper::call(int threads,
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (uint i = 0; i < lclips.size(); i++) {
     const Clip &lc = lclips[i];
-    if (lc.donor)
-      continue; // Donors never seed a call
+    // A donor never seeds a call: its records go to _p_donor only (see there),
+    // with no rescue, no fallback and no provenance row.
+    const bool donor = lc.donor;
     int t = omp_get_thread_num();
     string chrom = lc.chrom;
 
@@ -1337,7 +1339,7 @@ void Clipper::call(int threads,
                         max(lclip_pool[i],
                             max(linv_pool[i],
                                 max(ldel_pool[i], lbnd_pool[i]))));
-       if (!Configuration::getInstance()->call_provenance.empty())
+       if (!donor && !Configuration::getInstance()->call_provenance.empty())
          _p_eval[t].push_back("EVAL\tclip\t" + clip_src(lc, true) + "\t" +
                               to_string(lc.w) + "\t" + to_string(eff_w) + "\t" +
                               (eff_w >= Configuration::getInstance()->min_cluster_weight ? "1" : "0"));
@@ -1370,7 +1372,7 @@ void Clipper::call(int threads,
        // the gate on the clip evidence alone.
        bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
-         if (as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
+         if (!donor && as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
       lc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= lc.w) {
            ClipBndCand bc;
            bc.chrom = chrom;
@@ -1415,7 +1417,9 @@ void Clipper::call(int threads,
                                  chromosome_seqs[chrom] + lc.p);
                add_group_support(sv, lc, lbnd_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-               if (pass)
+               if (donor)
+                 _p_donor[t].push_back(sv);
+               else if (pass)
                  _p_svs[t].push_back(sv);
                else // sub-threshold candidate, for Caller
                  _p_sub[t].push_back({sv, eff_w});
@@ -1438,7 +1442,9 @@ void Clipper::call(int threads,
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
                add_group_support(sv, lc, linv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-               if (pass)
+               if (donor)
+                 _p_donor[t].push_back(sv);
+               else if (pass)
                  _p_svs[t].push_back(sv);
                else // sub-threshold candidate, for Caller
                  _p_sub[t].push_back({sv, eff_w});
@@ -1471,7 +1477,9 @@ void Clipper::call(int threads,
                    SV sv = SV("DUP", chrom, s, refbase, "<DUP>", eff_w, 0, 0, 0, true, jump);
                    add_group_support(sv, lc, ldup_mem[i], lclips, rclips);
                    sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-                   if (pass)
+                   if (donor)
+                     _p_donor[t].push_back(sv);
+                   else if (pass)
                      _p_svs[t].push_back(sv);
                    else // sub-threshold candidate, for Caller
                      _p_sub[t].push_back({sv, eff_w});
@@ -1527,7 +1535,9 @@ void Clipper::call(int threads,
                                          chromosome_seqs[chrom] + j);
                        add_group_support(sv, lc, ldel_mem[i], lclips, rclips);
                        sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-                       if (pass)
+                       if (donor)
+                         _p_donor[t].push_back(sv);
+                       else if (pass)
                          _p_svs[t].push_back(sv);
                        else // sub-threshold candidate, for Caller
                          _p_sub[t].push_back({sv, eff_w});
@@ -1535,7 +1545,7 @@ void Clipper::call(int threads,
                } else if (dQ > dR + min_sv_len) {
                    // INS: query gap exceeds reference gap
                    uint l = dQ - dR;
-                   if (!sub && l >= min_sv_len && lc.w >= Configuration::getInstance()->min_cluster_weight) { // never below the gate
+                   if (l >= min_sv_len && (donor || (!sub && lc.w >= Configuration::getInstance()->min_cluster_weight))) { // never below the gate, but for donors
                        sa_used = true;
                        SV sv = SV("INS", chrom, j, refbase, "<INS>", lc.w, 0, 0, 0, true, l);
                        // Reference bases the insertion replaces: j + dR is where the
@@ -1546,14 +1556,17 @@ void Clipper::call(int threads,
                        sv.add_reads(lc.names);
                        sv.add_sa_reads(lc.sa_names);
                        sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
-                       _p_svs[t].push_back(sv);
+                       if (donor)
+                         _p_donor[t].push_back(sv);
+                       else
+                         _p_svs[t].push_back(sv);
                    }
                }
                // If neither threshold met, sa_used stays false → paired-clip fallback
            }
        }
     }
-    if (sa_used) continue;
+    if (donor || sa_used) continue;
 
     // If SA evidence exists for this clip, skip paired-clip fallback to avoid
     // emitting conflicting calls on the same cluster.
@@ -1598,8 +1611,9 @@ void Clipper::call(int threads,
 #pragma omp parallel for num_threads(threads) schedule(static, 1)
   for (uint i = 0; i < rclips.size(); i++) {
     const Clip &rc = rclips[i];
-    if (rc.donor)
-      continue; // Donors never seed a call
+    // A donor never seeds a call: its records go to _p_donor only (see there),
+    // with no rescue, no fallback and no provenance row.
+    const bool donor = rc.donor;
     int t = omp_get_thread_num();
     string chrom = rc.chrom;
     
@@ -1613,7 +1627,7 @@ void Clipper::call(int threads,
                         max(rclip_pool[i],
                             max(rinv_pool[i],
                                 max(rdel_pool[i], rbnd_pool[i]))));
-       if (!Configuration::getInstance()->call_provenance.empty())
+       if (!donor && !Configuration::getInstance()->call_provenance.empty())
          _p_eval[t].push_back("EVAL\tclip\t" + clip_src(rc, false) + "\t" +
                               to_string(rc.w) + "\t" + to_string(eff_w) + "\t" +
                               (eff_w >= Configuration::getInstance()->min_cluster_weight ? "1" : "0"));
@@ -1646,7 +1660,7 @@ void Clipper::call(int threads,
        // the gate on the clip evidence alone.
        bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
-         if (as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
+         if (!donor && as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
       rc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= rc.w) {
            ClipBndCand bc;
            bc.chrom = chrom;
@@ -1689,7 +1703,9 @@ void Clipper::call(int threads,
                                  chromosome_seqs[chrom] + rc.p);
                add_group_support(sv, rc, rbnd_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-               if (pass)
+               if (donor)
+                 _p_donor[t].push_back(sv);
+               else if (pass)
                  _p_svs[t].push_back(sv);
                else // sub-threshold candidate, for Caller
                  _p_sub[t].push_back({sv, eff_w});
@@ -1709,7 +1725,9 @@ void Clipper::call(int threads,
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
                add_group_support(sv, rc, rinv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-               if (pass)
+               if (donor)
+                 _p_donor[t].push_back(sv);
+               else if (pass)
                  _p_svs[t].push_back(sv);
                else // sub-threshold candidate, for Caller
                  _p_sub[t].push_back({sv, eff_w});
@@ -1735,7 +1753,9 @@ void Clipper::call(int threads,
                    SV sv = SV("DUP", chrom, s, refbase, "<DUP>", eff_w, 0, 0, 0, true, jump);
                    add_group_support(sv, rc, rdup_mem[i], lclips, rclips);
                    sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-                   if (pass)
+                   if (donor)
+                     _p_donor[t].push_back(sv);
+                   else if (pass)
                      _p_svs[t].push_back(sv);
                    else // sub-threshold candidate, for Caller
                      _p_sub[t].push_back({sv, eff_w});
@@ -1768,7 +1788,9 @@ void Clipper::call(int threads,
                                          chromosome_seqs[chrom] + s);
                        add_group_support(sv, rc, rdel_mem[i], lclips, rclips);
                        sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-                       if (pass)
+                       if (donor)
+                         _p_donor[t].push_back(sv);
+                       else if (pass)
                          _p_svs[t].push_back(sv);
                        else // sub-threshold candidate, for Caller
                          _p_sub[t].push_back({sv, eff_w});
@@ -1776,7 +1798,7 @@ void Clipper::call(int threads,
                } else if (dQ > dR + min_sv_len) {
                    // INS: query gap exceeds reference gap
                    uint l = dQ - dR;
-                   if (!sub && l >= min_sv_len && rc.w >= Configuration::getInstance()->min_cluster_weight) { // never below the gate
+                   if (l >= min_sv_len && (donor || (!sub && rc.w >= Configuration::getInstance()->min_cluster_weight))) { // never below the gate, but for donors
                        sa_used = true;
                        SV sv = SV("INS", chrom, s, refbase, "<INS>", rc.w, 0, 0, 0, true, l);
                        // See the left-clip branch: s + dR is the partner breakpoint.
@@ -1784,14 +1806,17 @@ void Clipper::call(int threads,
                        sv.add_reads(rc.names);
                        sv.add_sa_reads(rc.sa_names);
                        sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
-                       _p_svs[t].push_back(sv);
+                       if (donor)
+                         _p_donor[t].push_back(sv);
+                       else
+                         _p_svs[t].push_back(sv);
                    }
                }
                // If neither threshold met, sa_used stays false → paired-clip fallback
            }
        }
     }
-    if (sa_used) continue;
+    if (donor || sa_used) continue;
 
     // If SA evidence exists for this clip, skip paired-clip fallback to avoid
     // emitting conflicting calls on the same cluster.
