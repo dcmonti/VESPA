@@ -96,6 +96,7 @@ private:
   void pcall(const vector<Cluster> &);
   // Reference length of each chromosome, filled once after loading.
   unordered_map<string, long> chrom_len;
+  void check_contigs(const string &path, const string &opt) const;
   void normalize_tandem_ins(SV &sv);
   // normalize_tandem_ins counters, summed under a critical section
   size_t n_tandem_dup = 0, n_tandem_ins = 0;
@@ -117,7 +118,7 @@ private:
   // returns the CIGAR as (length, op) pairs (op: 0=M, 1=I, 2=D).
   vector<pair<int, int>> ksw_align(const string &ref, const string &query);
   // Re-align a normal read's window around sv with ksw_align and test for a
-  // same-type indel of concordant size (used by --germline-realign).
+  // same-type indel of concordant size (fallback of the germline test).
   bool normal_read_concordant(bam1_t *aln, const string &chrom, const SV &sv,
                               int cl_s, int cl_e, int want, float min_ratio_len,
                               int diff_max, int diff_min_len);

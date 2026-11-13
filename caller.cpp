@@ -1,4 +1,5 @@
 #include "caller.hpp"
+#include "io_check.hpp"
 
 #include <cctype>
 #include <cstdlib>
@@ -21,7 +22,8 @@ uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
     return 0;
   bam1_t *aln = bam_init1();
   uint count = 0;
-  while (sam_itr_next(bam, it, aln) >= 0) {
+  int read_rc = 0;
+  while ((read_rc = sam_itr_next(bam, it, aln)) >= 0) {
     if (aln->core.flag &
         (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP))
       continue;
@@ -46,6 +48,7 @@ uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
     if (hit)
       ++count;
   }
+  check_sam_read(read_rc, bam);
   bam_destroy1(aln);
   hts_itr_destroy(it);
   return count;
@@ -64,6 +67,10 @@ static const int PARTNER_SA_TOL = 500;
 static const uint TEMPL_MIN_DEL_LEN = 200;
 static const uint TEMPL_MIN_READS = 2;
 static const uint TEMPL_MAX_FRAG_RATIO = 4;
+// Germline INS/DEL test: at most this many normal reads (MAPQ >= min_mapq) are
+// examined per SV. Bounds the cost at mismapping sinks; normal depth reaches it
+// nowhere else.
+static const int GERMLINE_MAX_READS = 1000;
 // Padding around the partner segment when fetching reads: a supplementary that
 // covers the fragment may start slightly before it.
 static const int PARTNER_PAD = 300;
@@ -107,7 +114,8 @@ Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
         sam_itr_queryi(idx, tid, beg, (int)bp[side] + PARTNER_PAD);
     if (!it)
       continue;
-    while (sam_itr_next(bam, it, aln) >= 0) {
+    int read_rc = 0;
+    while ((read_rc = sam_itr_next(bam, it, aln)) >= 0) {
       if (aln->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FDUP))
         continue;
       if (aln->core.qual < config->min_mapq)
@@ -155,6 +163,7 @@ Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
         q = semi + 1;
       }
     }
+    check_sam_read(read_rc, bam);
     hts_itr_destroy(it);
   }
   bam_destroy1(aln);
@@ -186,7 +195,8 @@ uint Caller::count_partner_sa_reads(samFile *bam, hts_idx_t *idx,
   bam1_t *aln = bam_init1();
   // Dedup by name: a read may have several records over the partner segment.
   unordered_set<string> seen;
-  while (sam_itr_next(bam, it, aln) >= 0) {
+  int read_rc = 0;
+  while ((read_rc = sam_itr_next(bam, it, aln)) >= 0) {
     if (aln->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FDUP))
       continue;
     // Supplementaries are kept: they are what this rescue looks for.
@@ -220,6 +230,7 @@ uint Caller::count_partner_sa_reads(samFile *bam, hts_idx_t *idx,
     if (hit)
       seen.insert(qname);
   }
+  check_sam_read(read_rc, bam);
   uint count = (uint)seen.size();
   bam_destroy1(aln);
   hts_itr_destroy(it);
@@ -338,6 +349,37 @@ static bool sv_total_order(const SV &a, const SV &b) {
   return a.reads < b.reads;
 }
 
+// A BAM aligned to another reference gives no calls, or calls at wrong
+// positions, without any error: fail when no contig of its header is in the
+// reference, or when a contig of the same name has another length. Contigs
+// absent from the reference (alts, decoys, chrY) are allowed.
+void Caller::check_contigs(const string &path, const string &opt) const {
+  samFile *f = hts_open(path.c_str(), "r");
+  sam_hdr_t *h = f ? sam_hdr_read(f) : nullptr;
+  if (h == nullptr)
+    fatal_error("cannot read the header of " + path + " (--" + opt + ")");
+  int shared = 0;
+  string mismatch;
+  for (int i = 0; i < sam_hdr_nref(h); ++i) {
+    const string name = sam_hdr_tid2name(h, i);
+    auto it = chrom_len.find(name);
+    if (it == chrom_len.end())
+      continue;
+    ++shared;
+    const long len = (long)sam_hdr_tid2len(h, i);
+    if (len != it->second && mismatch.empty())
+      mismatch = name + " is " + to_string(len) + " bp in " + path + " and " +
+                 to_string(it->second) + " bp in the reference";
+  }
+  sam_hdr_destroy(h);
+  hts_close(f);
+  if (shared == 0)
+    fatal_error("no contig of " + path + " (--" + opt + ") is in the reference " +
+                config->reference + ": aligned to another reference?");
+  if (!mismatch.empty())
+    fatal_error(mismatch + " (--" + opt + "): aligned to another reference?");
+}
+
 void Caller::run() {
   config = Configuration::getInstance();
   if (config->min_vaf > 0)
@@ -351,6 +393,12 @@ void Caller::run() {
   load_chromosomes(config->reference);
   for (const auto &c : chromosome_seqs)
     chrom_len[c.first] = c.second == nullptr ? 0 : (long)strlen(c.second);
+  if (chromosomes.empty())
+    fatal_error("no sequence in the reference " + config->reference +
+                " (--reference)");
+  check_contigs(config->bam, "bam");
+  if (!config->normal_contigs_bam.empty())
+    check_contigs(config->normal_contigs_bam, "normal-contigs-bam");
 
   SFSData sfs_data = parse_sfsfile(config->sfs);
   SFSs = sfs_data.sfss;
@@ -482,7 +530,7 @@ void Caller::run() {
       _prov.insert(_prov.end(), rows.begin(), rows.end());
     // Clips dropped next to a POA call ("donors") are often the split reads of
     // that event. A same-type donor whose ends match the call's within DUP_TOL
-    // (and, for INS, length within min_ratio) adds its reads to the call. All
+    // (and, for INS, length within min_length_ratio) adds its reads to the call. All
     // matching donors contribute, so the result is order-independent.
     {
       const long DUP_TOL = 200; // as the chain-junction duplicate check
@@ -519,7 +567,7 @@ void Caller::run() {
             continue;
           if (sv.type == "INS") {
             const double a = abs(d.l), b = abs(sv.l);
-            if (a <= 0 || b <= 0 || min(a, b) / max(a, b) < config->min_ratio)
+            if (a <= 0 || b <= 0 || min(a, b) / max(a, b) < config->min_length_ratio)
               continue;
           }
           added += add_record_support(sv, d);
@@ -1448,6 +1496,7 @@ void Caller::write_provenance() {
     o << r << "\n";
   for (const string &r : calls)
     o << r << "\n";
+  check_output_stream(o, config->call_provenance + " (--call-provenance)");
   spdlog::info("[PROVENANCE] {} EVAL/DISCARD and {} CALL rows written to {}",
                ev.size(), calls.size(), config->call_provenance);
 }
@@ -1461,6 +1510,7 @@ void Caller::write_sam() {
          << "LN:" << strlen(chromosome_seqs[chromosomes[i]]) << endl;
   for (size_t j = 0; j < alignments.size(); j++)
     osam << alignments[j] << endl;
+  check_output_stream(osam, config->poa + " (--poa)");
   osam.close();
 }
 
@@ -1476,14 +1526,14 @@ vector<Cluster> Caller::split_cluster_by_len(const Cluster &cluster) {
       float cl = subclusters[i].get_len();
       float current_ratio = min(cl, sl) / max(cl, sl);
       ratio = current_ratio;
-      if (current_ratio >= config->min_ratio)
+      if (current_ratio >= config->min_length_ratio)
         break;
     }
     if (i == subclusters.size()) {
       spdlog::debug(
           "[CALLER_FILTER][SPLIT_BY_LEN][NEW_SUBCLUSTER] chrom={} interval={}-{} read={} len={} subclusters={} min_ratio={}",
           cluster.chrom, cluster.s, cluster.e, sr.name, sl, subclusters.size(),
-          config->min_ratio);
+          config->min_length_ratio);
       subclusters.push_back(Cluster(cluster.chrom, cluster.s, cluster.e,
                                     cluster.cov, cluster.cov0, cluster.cov1,
                                     cluster.cov2));
@@ -1500,9 +1550,9 @@ vector<Cluster> Caller::split_cluster_by_len(const Cluster &cluster) {
 // Split of a cluster with reads on BOTH haplotypes. A somatic event on both
 // haplotypes (LOH, mis-phasing) is one allele, so per-haplotype splitting
 // would call it from one haplotype's reads only, or not at all.
-// 1. HP1/HP2 length subclusters with mean lengths within min_ratio are merged
+// 1. HP1/HP2 length subclusters with mean lengths within min_length_ratio are merged
 //    (greedy on decreasing ratio, ties by index);
-// 2. each untagged read joins the candidate with the best ratio >= min_ratio,
+// 2. each untagged read joins the candidate with the best ratio >= min_length_ratio,
 //    ties to the lowest index (merged candidates come first);
 // 3. untagged reads matching nothing are split by length;
 // 4. of {largest merged, HP1-only, HP2-only, fallback} the two largest are
@@ -1527,7 +1577,7 @@ vector<Cluster> Caller::split_cluster_both_hp(const Cluster &cluster,
   for (size_t i = 0; i < sub1.size(); ++i)
     for (size_t j = 0; j < sub2.size(); ++j) {
       const float r = len_ratio(sub1[i].get_len(), sub2[j].get_len());
-      if (r >= config->min_ratio)
+      if (r >= config->min_length_ratio)
         pairs.push_back({r, i, j});
     }
   sort(pairs.begin(), pairs.end(), [](const Pair &a, const Pair &b) {
@@ -1591,7 +1641,7 @@ vector<Cluster> Caller::split_cluster_both_hp(const Cluster &cluster,
     float best_r = -1.0f;
     for (size_t c = 0; c < cands.size(); ++c) {
       const float r = len_ratio(cands[c].get_len(), sl);
-      if (r >= config->min_ratio && r > best_r) {
+      if (r >= config->min_length_ratio && r > best_r) {
         best = (int)c;
         best_r = r;
       }
@@ -1762,7 +1812,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
       for (uint i = 0; i < subclusters_1.size(); i++) {
         float cl = subclusters_1[i].get_len();
         float r = min(cl, sl) / max(cl, sl);
-        if (r >= config->min_ratio && r > best_ratio_1) {
+        if (r >= config->min_length_ratio && r > best_ratio_1) {
           best_1 = i;
           best_ratio_1 = r;
         }
@@ -1773,7 +1823,7 @@ vector<Cluster> Caller::split_cluster(const Cluster &cluster) {
       for (uint i = 0; i < subclusters_2.size(); i++) {
         float cl = subclusters_2[i].get_len();
         float r = min(cl, sl) / max(cl, sl);
-        if (r >= config->min_ratio && r > best_ratio_2) {
+        if (r >= config->min_length_ratio && r > best_ratio_2) {
           best_2 = i;
           best_ratio_2 = r;
         }
@@ -2069,7 +2119,7 @@ static int ksw_ext_len(const string &target, const string &query, int *t_len) {
 // of [a, b] can be placed anywhere inside it: the inserted S at x is then a
 // rotation of the copy. S's prefix is extended (ksw2, tolerating consensus
 // indels) along the reference right of x and its reversed suffix left of x;
-// if together they cover S up to min_ratio:
+// if together they cover S up to min_length_ratio:
 //   - the record moves to the left end of the copy (at most |S|), S rotated;
 //   - a single-copy segment is written as DUP (still measured as the INS it
 //     was called as, measured_as_ins); one unit of a longer tandem array (the
@@ -2099,7 +2149,7 @@ void Caller::normalize_tandem_ins(SV &sv) {
   const int m1 = ksw_ext_len(right, S, &t1);
   string rS(S.rbegin(), S.rend()), rleft(left.rbegin(), left.rend());
   const int m2 = ksw_ext_len(rleft, rS, &t2);
-  if ((double)(m1 + m2) < config->min_ratio * L)
+  if ((double)(m1 + m2) < config->min_length_ratio * L)
     return;
   // S = S[0, m1) (right of x) + S[m1, L) (left of x): the copy starts L - m1
   // bases before x.
@@ -2115,8 +2165,8 @@ void Caller::normalize_tandem_ins(SV &sv) {
   const string prev(seq + pbeg, pos - pbeg);
   string rseg(seg.rbegin(), seg.rend()), rprev(prev.rbegin(), prev.rend());
   int u1 = 0, u2 = 0;
-  const bool array = ksw_ext_len(next, seg, &u1) >= config->min_ratio * L ||
-                     ksw_ext_len(rprev, rseg, &u2) >= config->min_ratio * L;
+  const bool array = ksw_ext_len(next, seg, &u1) >= config->min_length_ratio * L ||
+                     ksw_ext_len(rprev, rseg, &u2) >= config->min_length_ratio * L;
   const string refbase(seq + pos - 1, 1);
   sv.s = (uint)pos;
   sv.refall = refbase;
@@ -2224,7 +2274,7 @@ bool Caller::normal_read_concordant(bam1_t *aln, const string &chrom,
 }
 
 // Read-based germline filter: an INS/DEL is germline when at least
-// germline_min_reads normal reads (MAPQ >= min_mapq, at most germline_max_reads
+// germline_min_reads normal reads (MAPQ >= min_mapq, at most GERMLINE_MAX_READS
 // examined) carry a concordant indel near the breakpoint (ratio or difference
 // test, see config.hpp).
 bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
@@ -2258,19 +2308,20 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
   int examined = 0; // normal reads passing the flag/MAPQ filter
   bool germline = false;
 
-  while (!germline && sam_itr_next(_p_normal_bam[t], itr, aln) > 0) {
+  int read_rc = 0;
+  while (!germline && (read_rc = sam_itr_next(_p_normal_bam[t], itr, aln)) > 0) {
     if (aln->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP))
       continue;
     if ((int)aln->core.qual < (int)config->min_mapq)
       continue; // only reads with at least the call min mapq
-    if (++examined > config->germline_max_reads)
+    if (++examined > GERMLINE_MAX_READS)
       break; // cap: bound cost in high-depth/repeat loci
     // read must span the breakpoint to carry the event
     if (aln->core.pos > sv.s || (int)(bam_endpos(aln) - 1) < sv.s)
       continue;
 
-    // Concordant if the BAM CIGAR carries the indel or, with
-    // --germline-realign, the ksw2 re-alignment does (fallback only: additive).
+    // Concordant if the BAM CIGAR carries the indel or the ksw2 re-alignment
+    // does (fallback only: additive).
     bool read_concordant = false;
     auto cigar_ops = decode_cigar(aln);
     uint rpos = aln->core.pos;
@@ -2300,8 +2351,7 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
       if ((int)rpos > sv_end + win)
         break; // past the region
     }
-    if (!read_concordant && config->germline_realign &&
-        (cl_e - cl_s) <= config->germline_realign_max_len)
+    if (!read_concordant && (cl_e - cl_s) <= config->germline_realign_max_len)
       read_concordant = normal_read_concordant(
           aln, chrom, sv, cl_s, cl_e, want, min_ratio_len, diff_max, diff_min_len);
     if (read_concordant)
@@ -2309,6 +2359,7 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
     if (support >= config->germline_min_reads)
       germline = true;
   }
+  check_sam_read(read_rc, _p_normal_bam[t]);
 
   spdlog::debug("[GERMLINE_CHECK] sv={}:{} type={} sv_len={} | normal_examined={} "
                 "concordant={} (min_reads={} min_ratio={:.2f} mapq>={}) -> {}",
@@ -2478,7 +2529,8 @@ void Caller::collect_call_stats(vector<SV> &recs) {
           // Such reads count as HP0. DEL, DUP and INV records are unaffected
           // in practice: their region holds the primaries of both sides.
           unordered_map<string, int> primary_hp;
-          while (sam_itr_next(tbam, it, aln) > 0) {
+          int read_rc = 0;
+          while ((read_rc = sam_itr_next(tbam, it, aln)) > 0) {
             if (aln->core.flag & (BAM_FSECONDARY | BAM_FUNMAP))
               continue;
             string qn = bam_get_qname(aln);
@@ -2518,6 +2570,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             if (best > 0)
               lens.push_back(best);
           }
+          check_sam_read(read_rc, tbam);
           for (const string &qn : seen) {
             auto ph = primary_hp.find(qn);
             const int hp = ph == primary_hp.end() ? 0 : ph->second;
@@ -2566,7 +2619,8 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     int spanning = 0, lowq = 0, conc = 0, poly = 0, pclip = 0,
         nhp[3] = {0, 0, 0};
     vector<int> seen_lens;
-    while (sam_itr_next(_p_normal_bam[0], it, aln) > 0) {
+    int read_rc = 0;
+    while ((read_rc = sam_itr_next(_p_normal_bam[0], it, aln)) > 0) {
       if (aln->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP))
         continue;
       if ((int)aln->core.qual < (int)config->min_mapq) {
@@ -2632,6 +2686,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
       if (poly_hit || clip_poly)
         ++poly;
     }
+    check_sam_read(read_rc, _p_normal_bam[0]);
     hts_itr_destroy(it);
     sv.stats.n_exam = spanning;
     sv.stats.n_pclip = pclip;
@@ -2910,7 +2965,8 @@ bool Caller::is_germline_breakend(const SV &sv, int t) {
 
   bam1_t *aln = bam_init1();
   bool germline = false;
-  while (!germline && sam_itr_next(_p_normal_bam[t], itr, aln) > 0) {
+  int read_rc = 0;
+  while (!germline && (read_rc = sam_itr_next(_p_normal_bam[t], itr, aln)) > 0) {
     if (aln->core.flag & BAM_FSECONDARY)
       continue;
     uint8_t *sa_tag = bam_aux_get(aln, "SA");
@@ -2964,6 +3020,7 @@ bool Caller::is_germline_breakend(const SV &sv, int t) {
         germline = true;
     }
   }
+  check_sam_read(read_rc, _p_normal_bam[t]);
   bam_destroy1(aln);
   hts_itr_destroy(itr);
   return germline;
@@ -3338,7 +3395,7 @@ void Caller::filter_sv_chains() {
       // they are duplicates from different clusters of the same event
       bool weight_ok = (d == 0) || (w_r >= 0.9);
       if (d < 100 && weight_ok &&
-          l_r >= config->min_ratio) {
+          l_r >= config->min_length_ratio) {
         double sim;
         if (sv.type == "DEL")
           sim = rapidfuzz::fuzz::ratio(sv.refall, prev.refall);

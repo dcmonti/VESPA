@@ -1,5 +1,6 @@
 #include "clipper.hpp"
 #include "config.hpp"
+#include "io_check.hpp"
 
 #include <fstream>
 #include <unordered_set>
@@ -20,6 +21,10 @@ constexpr uint CLIP_BND_RESCUE_MIN_SA_FRAC_INV = 2; // nsa*2 >= w
 // min_cluster_weight alone and holds >= this percent of the winner's count, so
 // a cluster folding two junctions to different partners calls both.
 constexpr uint MULTI_GROUP_MIN_PCT = 30;
+// Same-chromosome, opposite-strand split alignments whose ends are at least
+// this far apart (bp) are emitted as a BND instead of one INV spanning the
+// whole gap. Same-strand events are unaffected.
+constexpr uint MIN_BND_DIST = 5000000;
 
 struct SAGroup {
   string sa_chrom;
@@ -83,15 +88,24 @@ static void annotate_junction(SV &sv, int dq, const string &ins_seq,
 // Opposite strand (inversion) mirrors it, matching the INV emission so the
 // degeneracy test measures the point that will be emitted. Cross-chromosome
 // and BND-distance pairs keep the SA start, which is the emitted mate anchor.
+// True for an opposite-strand split alignment whose ends are at least
+// MIN_BND_DIST apart: emitted as a BND, not as an INV. The chromosome test is
+// left to the caller.
+static bool far_opposite_strand(const Clip &c) {
+  if (c.primary_reverse == c.sa_reverse)
+    return false;
+  // sa_pos is 1-based (SAM spec); c.p is 0-based (htslib)
+  const uint sa_pos0 = c.sa_pos > 0 ? c.sa_pos - 1 : 0;
+  const uint dist = (c.p > sa_pos0) ? (c.p - sa_pos0) : (sa_pos0 - c.p);
+  return dist >= MIN_BND_DIST;
+}
+
 static uint sa_junction(const Clip &c) {
   if (c.sa_chrom != c.chrom)
     return c.sa_pos;
   if (c.primary_reverse == c.sa_reverse)
     return c.starting ? (c.sa_pos + c.sa_ref_len) : c.sa_pos;
-  const uint sa_pos0 = c.sa_pos > 0 ? c.sa_pos - 1 : 0;
-  const uint min_bnd = Configuration::getInstance()->min_bnd_dist;
-  const uint dist = (c.p > sa_pos0) ? (c.p - sa_pos0) : (sa_pos0 - c.p);
-  if (min_bnd > 0 && dist >= min_bnd)
+  if (far_opposite_strand(c))
     return c.sa_pos;
   return c.starting ? c.sa_pos : (c.sa_pos + c.sa_ref_len);
 }
@@ -614,13 +628,7 @@ void Clipper::store_clip_clusters(const vector<Clip> &lclips,
     string pred_len = ".";
     string diff_s = ".", dR_s = ".", dQ_s = ".";
 
-    uint dump_sa_pos0 = c.sa_pos > 0 ? c.sa_pos - 1 : 0;
-    uint dump_dist =
-        (c.p > dump_sa_pos0) ? (c.p - dump_sa_pos0) : (dump_sa_pos0 - c.p);
-    uint dump_min_bnd = config->min_bnd_dist;
-    bool dump_opp = (c.primary_reverse != c.sa_reverse);
-    if (c.sa_chrom != c.chrom ||
-        (dump_min_bnd > 0 && dump_opp && dump_dist >= dump_min_bnd)) {
+    if (c.sa_chrom != c.chrom || far_opposite_strand(c)) {
       branch = "BND";
       // dQ tells a flush junction from one skipping a templated fragment.
       dQ_s = std::to_string(c.dq);
@@ -677,6 +685,7 @@ void Clipper::store_clip_clusters(const vector<Clip> &lclips,
     write_one(c, true);
   for (const Clip &c : rclips)
     write_one(c, false);
+  check_output_stream(f, config->clip_clusters + " (--clip-clusters)");
   f.close();
 }
 
@@ -695,6 +704,7 @@ void Clipper::store_vote_groups() {
        "\tgroup_p_1based\n";
   for (const string &b : vote_dump)
     f << b;
+  check_output_stream(f, config->clip_clusters + ".votes (--clip-clusters)");
   f.close();
 }
 
@@ -1063,12 +1073,8 @@ void Clipper::call(int threads,
                       uint &e) -> bool {
       if (!c.sa_has_info || c.sa_query_len == 0) return false;
       const bool same_strand = (c.primary_reverse == c.sa_reverse);
-      const uint sa_pos0 = c.sa_pos > 0 ? c.sa_pos - 1 : 0;
-      const uint min_bnd = Configuration::getInstance()->min_bnd_dist;
-      const uint dist = (c.p > sa_pos0) ? (c.p - sa_pos0) : (sa_pos0 - c.p);
       // Same as_bnd test as emission: skip clips emitted as INV/DEL/DUP.
-      const bool as_bnd = (c.sa_chrom != c.chrom) ||
-                          (min_bnd > 0 && !same_strand && dist >= min_bnd);
+      const bool as_bnd = (c.sa_chrom != c.chrom) || far_opposite_strand(c);
       if (!as_bnd) return false;
       // Mate breakend, mirroring the two emission formulas (1-based -> 0-based).
       const uint mate = is_left
@@ -1173,14 +1179,10 @@ void Clipper::call(int threads,
        uint min_sv_len = Configuration::getInstance()->min_sv_length;
        // sa_pos is 1-based (SAM spec); lc.p is 0-based (htslib) → convert
        uint sa_pos0 = lc.sa_pos > 0 ? lc.sa_pos - 1 : 0;
-       // Opposite-strand same-chrom junctions farther apart than min_bnd_dist
+       // Opposite-strand same-chrom junctions farther apart than MIN_BND_DIST
        // are translocations, emitted as BND. A huge same-strand event stays a
        // genuine DEL/DUP.
-       uint intra_dist = (lc.p > sa_pos0) ? (lc.p - sa_pos0) : (sa_pos0 - lc.p);
-       uint min_bnd_dist = Configuration::getInstance()->min_bnd_dist;
-       bool opp_strand = (lc.primary_reverse != lc.sa_reverse);
-       bool as_bnd = (lc.sa_chrom != chrom) ||
-                     (min_bnd_dist > 0 && opp_strand && intra_dist >= min_bnd_dist);
+       bool as_bnd = (lc.sa_chrom != chrom) || far_opposite_strand(lc);
        // Below the gate: a BND goes to Caller's BAM rescue (see ClipBndCand),
        // and every candidate goes to _p_sub, for Caller to add chain-junction
        // reads of the same event. `pass` gates the clip evidence alone.
@@ -1407,11 +1409,7 @@ void Clipper::call(int threads,
        // sa_pos is 1-based (SAM spec); rc.p is 0-based (htslib) → convert
        uint sa_pos0 = rc.sa_pos > 0 ? rc.sa_pos - 1 : 0;
        // BND classification and sub-threshold handling as in the left loop.
-       uint intra_dist = (rc.p > sa_pos0) ? (rc.p - sa_pos0) : (sa_pos0 - rc.p);
-       uint min_bnd_dist = Configuration::getInstance()->min_bnd_dist;
-       bool opp_strand = (rc.primary_reverse != rc.sa_reverse);
-       bool as_bnd = (rc.sa_chrom != chrom) ||
-                     (min_bnd_dist > 0 && opp_strand && intra_dist >= min_bnd_dist);
+       bool as_bnd = (rc.sa_chrom != chrom) || far_opposite_strand(rc);
        bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
          if (!donor && as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&

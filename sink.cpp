@@ -1,4 +1,5 @@
 #include "sink.hpp"
+#include "io_check.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -80,7 +81,8 @@ vector<int> SinkMask::depth_at(const string &bam, int threads, int min_mapq,
     if (!it)
       continue;
     int n = 0;
-    while (sam_itr_next(f[t], it, aln[t]) > 0) {
+    int read_rc = 0;
+    while ((read_rc = sam_itr_next(f[t], it, aln[t])) > 0) {
       const bam1_t *a = aln[t];
       // the reads of n_exam in Caller::collect_call_stats
       if (a->core.flag & (BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FUNMAP))
@@ -91,6 +93,7 @@ vector<int> SinkMask::depth_at(const string &bam, int threads, int min_mapq,
         continue;
       ++n;
     }
+    check_sam_read(read_rc, f[t]);
     hts_itr_destroy(it);
     depth[i] = n;
   }

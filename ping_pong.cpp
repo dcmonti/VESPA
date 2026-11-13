@@ -1,4 +1,5 @@
 #include "ping_pong.hpp"
+#include "io_check.hpp"
 
 #include "chromosomes.hpp"
 
@@ -134,6 +135,7 @@ bool PingPong::load_batch_bam(int p) {
     if (nseqs == config->batch_size)
       return true;
   }
+  check_sam_read(o, bam_file);
   assert(o == -1);
 
   // Last batch is incomplete: pad with nullptr, since stale alignments from
@@ -216,6 +218,7 @@ bool PingPong::load_batch_fastq(int threads, int batch_size, int p) {
       return true;
     }
   }
+  check_kseq_read(k, fastq_file, config->fastq);
   return n != 0 ? true : false;
 }
 
@@ -225,7 +228,11 @@ batch_type_t PingPong::process_batch(const rb3_fmi_t *index, int p,
   batch_type_t solutions;
   // store read id once for all strings to save space, is it worth it?
   if (!bam_mode) {
-    for (uint j = 0; j < read_seqs[p][thread].size(); j++) {
+    // Only the reads of this load: read_seqs keeps batch_size/threads slots,
+    // and those past the last read of a short (last) batch still hold the
+    // reads loaded two batches ago, which would be searched and output again.
+    // fastq_entries is cleared at each load.
+    for (uint j = 0; j < fastq_entries[p][thread].size(); j++) {
       uint8_t *P = hpc_mode ? read_seqs_hpc[p][thread][j]
                             : read_seqs[p][thread][j];
       int len = hpc_mode
@@ -297,6 +304,9 @@ int PingPong::search() {
   spdlog::info("Restoring index..");
   rb3_fmi_t index;
   rb3_fmi_restore(&index, config->index.c_str(), 0);
+  if (index.e == nullptr && index.r == nullptr)
+    config->fail("cannot load the index " + config->index +
+                 " (--index): not a ropebwt3 index");
 
   // HPC mode follows --hpc only; the index must have been built to match.
   hpc_mode = config->hpc;
@@ -306,7 +316,9 @@ int PingPong::search() {
                  config->hpc_cap);
   if (config->bam != "") {
     bam_file = hts_open(config->bam.c_str(), "r");
-    bam_header = sam_hdr_read(bam_file);
+    bam_header = bam_file ? sam_hdr_read(bam_file) : nullptr;
+    if (bam_header == nullptr)
+      config->fail("cannot read " + config->bam + " (--bam)");
     bgzf_mt(bam_file->fp.bgzf, 8, 1);
     bam_mode = 1;
   } else if (config->fastq != "") {
@@ -316,6 +328,8 @@ int PingPong::search() {
         "If you get a segfault, please consider reducing the batch "
         "size (--bsize) to something <= the number of reads in the sample");
     fastq_file = gzopen(config->fastq.c_str(), "r");
+    if (fastq_file == nullptr)
+      config->fail("cannot read " + config->fastq + " (--fastx)");
     fastq_iterator = kseq_init(fastq_file);
     bam_mode = 0;
   } else {

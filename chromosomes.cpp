@@ -1,4 +1,5 @@
 #include "chromosomes.hpp"
+#include "io_check.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,8 @@ unordered_map<string, char *> chromosome_seqs;
 void load_chromosomes(string path) {
   spdlog::info("Loading reference genome from {}..", path);
   gzFile fp = gzopen(path.c_str(), "r");
+  if (fp == nullptr)
+    fatal_error("cannot read the reference " + path);
   kseq_t *seq = kseq_init(fp);
   int l;
   while ((l = kseq_read(seq)) >= 0) {
@@ -26,6 +29,7 @@ void load_chromosomes(string path) {
     s[l] = '\0';
     chromosome_seqs[seq->name.s] = s;
   }
+  check_kseq_read(l, fp, path);
   kseq_destroy(seq);
   gzclose(fp);
 }

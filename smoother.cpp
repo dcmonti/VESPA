@@ -1,4 +1,5 @@
 #include "smoother.hpp"
+#include "io_check.hpp"
 
 // Smoothing a bam1_t changes only data (reallocated), l_data, core.n_cigar and
 // core.l_qseq; every other field is kept.
@@ -223,8 +224,9 @@ double Smoother::compute_maxaccuracy() {
   bgzf_mt(bam_file->fp.bgzf, 8, 1);
   bam1_t *alignment = bam_init1();
   vector<double> accuracies;
+  int read_rc = 0;
   while (accuracies.size() < 10000 &&
-         sam_read1(bam_file, bam_header, alignment) >= 0) {
+         (read_rc = sam_read1(bam_file, bam_header, alignment)) >= 0) {
     if (alignment == nullptr) {
       spdlog::critical("nullptr. Why are we here? Please check");
       exit(1);
@@ -297,6 +299,7 @@ double Smoother::compute_maxaccuracy() {
     free(read_seq);
     accuracies.push_back(num_mismatch / (double)num_match);
   }
+  check_sam_read(read_rc, bam_file);
   bam_destroy1(alignment);
   sam_hdr_destroy(bam_header);
   hts_idx_destroy(bam_index);
@@ -418,8 +421,8 @@ void Smoother::run() {
           process_batch(bam_entries[p][i - 2], p, i - 2);
       }
     }
-    if (should_terminate)
-      return;
+    if (should_terminate) // a sam_write1 failed: the output BAM is invalid
+      fatal_error("error writing the smoothed BAM to stdout (disk full?)");
     p += 1;
     p %= modulo;
     b += 1;
@@ -437,7 +440,8 @@ void Smoother::run() {
   sam_hdr_destroy(bam_header);
   hts_idx_destroy(bam_index);
   sam_close(bam_file);
-  sam_close(out_bam_file);
+  if (sam_close(out_bam_file) < 0)
+    fatal_error("error writing the smoothed BAM to stdout (disk full?)");
 
   // deallocate stuff
   for (int i = 0; i < modulo; ++i) {
@@ -458,8 +462,9 @@ void Smoother::run() {
 bool Smoother::load_batch_bam(int p) {
   int i = 0;     // current position per thread where to load read
   int nseqs = 0; // loaded seqs
-  while (sam_read1(bam_file, bam_header,
-                   bam_entries[p][nseqs % config->threads][i]) >= 0) {
+  int read_rc = 0;
+  while ((read_rc = sam_read1(bam_file, bam_header,
+                   bam_entries[p][nseqs % config->threads][i])) >= 0) {
     bam1_t *alignment = bam_entries[p][nseqs % config->threads][i];
     if (alignment == nullptr) {
       spdlog::critical("nullptr. Why are we here? Please check");
@@ -517,6 +522,7 @@ bool Smoother::load_batch_bam(int p) {
     if (nseqs == config->batch_size)
       return true;
   }
+  check_sam_read(read_rc, bam_file);
   // last batch is incomplete since we reached the end of .bam file
   // TODO: can we do like in ping_pong?
   if (nseqs != config->batch_size) {

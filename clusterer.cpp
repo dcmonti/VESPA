@@ -1,4 +1,5 @@
 #include "clusterer.hpp"
+#include "io_check.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -232,8 +233,9 @@ void Clusterer::align_and_extend() {
 bool Clusterer::load_batch(int p) {
   int i = 0;
   int nseqs = 0;
-  while (sam_read1(bam_file, bam_header,
-                   bam_entries[p][nseqs % config->threads][i]) >= 0) {
+  int read_rc = 0;
+  while ((read_rc = sam_read1(bam_file, bam_header,
+                   bam_entries[p][nseqs % config->threads][i])) >= 0) {
     bam1_t *aln = bam_entries[p][nseqs % config->threads][i];
     if (aln == nullptr) {
       spdlog::critical("nullptr. Why are we here? Please check");
@@ -255,6 +257,7 @@ bool Clusterer::load_batch(int p) {
     if (nseqs == config->batch_size)
       return true;
   }
+  check_sam_read(read_rc, bam_file);
   // last batch is incomplete since we reached the end of .bam file
   // TODO: can we do like in ping_pong?
   if (nseqs != config->batch_size) {
@@ -1162,7 +1165,8 @@ void Clusterer::fill_clusters() {
         cluster.chrom + ":" + to_string(min_s) + "-" + to_string(max_e);
     hts_itr_t *itr =
         sam_itr_querys(_p_bam_index[t], _p_bam_header[t], region.c_str());
-    while (sam_itr_next(_p_bam_file[t], itr, _p_aln[t]) > 0) {
+    int read_rc = 0;
+    while ((read_rc = sam_itr_next(_p_bam_file[t], itr, _p_aln[t])) > 0) {
       bam1_t *aln = _p_aln[t];
       if (aln->core.flag & BAM_FUNMAP || aln->core.flag & BAM_FSUPPLEMENTARY ||
           aln->core.flag & BAM_FSECONDARY)
@@ -1234,6 +1238,8 @@ void Clusterer::fill_clusters() {
         cluster.add_subread(qname, _seq, hp_t);
       }
     }
+    if (itr != nullptr) // a null iterator also returns -2: no reads, as before
+      check_sam_read(read_rc, _p_bam_file[t]);
     if (cluster.size() >= config->min_cluster_weight) {
       cluster.set_cov(coverages);
       cluster.set_reads(locus_reads);
@@ -1271,5 +1277,6 @@ void Clusterer::store_clusters() {
       clofile << "\t" << cluster.get_name(i) << ":" << cluster.get_seq(i);
     clofile << endl;
   }
+  check_output_stream(clofile, config->clusters + " (--clusters)");
   clofile.close();
 }
