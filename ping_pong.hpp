@@ -76,11 +76,9 @@ private:
   vector<vector<vector<uint>>> read_seq_lengths;
   vector<vector<vector<uint>>> read_seq_max_lengths;
   vector<vector<vector<uint8_t *>>> read_seqs;
-  // HPC-mode parallel buffers (same shape as read_seqs). For each read we
-  // store the HPC-compressed nt6 sequence, its length, and an int array
-  // `hpc_to_orig[0..hpc_len]` mapping each compressed position back to the
-  // first original position of that run (with a sentinel at index hpc_len
-  // equal to the original length). Allocated/grown alongside read_seqs.
+  // HPC-mode buffers, shaped like read_seqs: compressed nt6 sequence, its
+  // length, and hpc_to_orig[0..hpc_len] (first original position of each run;
+  // sentinel hpc_len = original length).
   vector<vector<vector<uint8_t *>>> read_seqs_hpc;
   vector<vector<vector<int *>>> read_seqs_hpc_map;
   vector<vector<vector<uint>>> read_seqs_hpc_lengths;

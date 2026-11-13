@@ -8,8 +8,8 @@ using namespace std;
 
 namespace {
 
-// The distance of the original code, with the same float expression in the
-// same order: the comparisons against 0.99f and 0.4f must not flip.
+// Same float expression as hac_legacy(): comparisons against 0.99f and 0.4f
+// must not flip.
 inline float hull_dist(const Hull &a, const Hull &b) {
   int overlap = max(0, min(a.e, b.e) - max(a.s, b.s));
   float len_a = (float)(a.e - a.s);
@@ -40,19 +40,13 @@ struct Merge {
   float h;
 };
 
-// Greedy complete linkage on m nodes whose order is the order of their
-// representatives. Appends the merges, in the order they happen, to `out`.
-//
-// nn_cache = false: the scan of the original code, O(m^2) per merge.
-// nn_cache = true: for each active row u, nn[u] is the first v > u at minimum
-// d(u, v); a step takes the first u at minimum nnd[u]. That is the pair the
-// full scan finds (lowest distance, then lowest u, then lowest v), so the
-// merges and their order are the same. After merging u and v:
-// - row u is recomputed (all its entries changed);
-// - rows that pointed to u or v are recomputed;
-// - any other row k keeps a valid cache: d(k, u) can only grow under the max
-//   update, and if it was already tied with nnd[k], then nn[k] < u (nn[k] is
-//   the first minimum) and still wins. Its entry for v no longer matters.
+// Greedy complete linkage on m nodes (in representative order); appends the
+// merges, in order, to `out`.
+// nn_cache = false: full O(m^2) scan per merge.
+// nn_cache = true: nn[u] is the first v > u at minimum d(u, v), and a step
+// takes the first u at minimum nnd[u] -- the same pair as the full scan. After
+// a merge only row u and the rows pointing to u or v are recomputed: for any
+// other row d(k, u) can only grow, and on a tie nn[k] < u still wins.
 // O(m^2) typical, O(m^3) worst case (Muellner 2011, "generic" algorithm).
 void greedy_complete_linkage(const vector<Hull> &nh, bool nn_cache,
                              vector<Merge> &out) {
@@ -157,9 +151,7 @@ size_t choose_state(const vector<float> &h) {
 } // namespace
 
 vector<vector<int>> hac_legacy(const vector<Hull> &hulls) {
-  // The per-interval clustering of Clusterer::cluster_by_proximity as of
-  // v1.0.1, unchanged except that the hulls are given instead of being
-  // recomputed for every pair.
+  // Reference implementation (v1.0.1), kept for --hac-check.
   const int n_sfs = hulls.size();
   if (n_sfs == 0)
     return {};
@@ -239,40 +231,18 @@ vector<vector<int>> hac_legacy(const vector<Hull> &hulls) {
   return states[best_state_idx].clusters;
 }
 
-// Why hac_fast() gives the output of hac_legacy(), item by item.
-//
-// Merge history (replaces the copy of the clustering after every merge). The
-// cut needs only the heights; the clusters of the chosen state are rebuilt by
-// replaying its merges on linked lists, which reproduces the member order
-// (u's members, then v's).
-//
-// Overlap components. Two SFSs whose hulls do not overlap have d = 1.0f, and
-// the max update keeps it at 1.0f, above the 0.99 stop: no cluster ever spans
-// two components. Merges in one component do not touch the distances of
-// another, and the first-in-index-order tie-break restricted to a component is
-// the same as the global one, so each component, run alone, makes the same
-// merges in the same order as in the whole interval. Complete linkage is
-// monotone (a merge at height h leaves no distance below h), so the global
-// sequence of heights is the sorted union of the per-component ones, and the
-// cut is applied to that pooled sequence. It selects state s* = s - 1 where
-// height[s] > height[s-1] strictly: the first state above 0.4 has a predecessor
-// at or below 0.4 (state 0 is at 0), so the largest qualifying jump is
-// positive. State s* is then exactly "all merges of height <= h*", h* =
-// height[s*], in every component; ties at h* are all in. With no state above
-// 0.4 every merge is kept. If s* = 0, h* = 0 and no merge is at 0 (the first
-// one is above 0.4), so all singletons, as in the original.
-//
-// Collapse of identical hulls. d = 0 iff the hulls are equal: a placed SFS
-// spans from the last placed base before it to the first placed base after it
-// (Clusterer::extend_alignment), so hulls are never empty. Equal hulls merge
-// first, at height 0 (0 is the global minimum while such a pair exists), the
-// lowest index absorbing the others in increasing order; after that the
-// classes behave as single nodes at the same distances. Dropping these height-0
-// merges from the sequence does not move the cut: they are never above 0.4,
-// and the first merge above 0.4 still measures its jump from a height of 0. An
-// empty hull would have d = 1 to its copies, so it is never collapsed.
-//
-// Nearest-neighbour cache: see greedy_complete_linkage().
+// Why hac_fast() gives the output of hac_legacy():
+// - Merge history: the cut needs only the heights; the chosen state is rebuilt
+//   by replaying its merges on linked lists (u's members, then v's).
+// - Overlap components: non-overlapping hulls have d = 1.0f, above the 0.99
+//   stop, so no cluster spans two components and each component makes the same
+//   merges in the same order alone. Complete linkage is monotone, so the global
+//   heights are the sorted union of the per-component ones, and the cut on them
+//   selects exactly "all merges of height <= h*" (ties included).
+// - Collapse of identical hulls: d = 0 iff the hulls are equal (hulls are never
+//   empty), so equal hulls merge first at height 0, lowest index absorbing the
+//   rest; dropping these merges does not move the cut (never above 0.4).
+// - Nearest-neighbour cache: see greedy_complete_linkage().
 vector<vector<int>> hac_fast(const vector<Hull> &hulls, const HacOptions &opt,
                              HacStats *stats) {
   const int n = hulls.size();

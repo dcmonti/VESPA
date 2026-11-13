@@ -55,10 +55,10 @@ DEFAULTS = {
         "max_sfs_length": 500,
     },
     "call": {
-        "min_cluster_weight": 5,
+        "min_cluster_weight": 3,
         "min_sv_length": 50,
         "min_mapq": 60,
-        "min_vaf": 0,
+        "min_vaf": 0.05,
         "clipped": True,
         "noht": False,
         "save_clusters": False,

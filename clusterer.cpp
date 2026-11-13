@@ -7,13 +7,9 @@
 namespace {
 
 // Max query gap (or overlap) between two consecutive supplementary segments for
-// their junction to be considered (see ChainJunction). A larger gap hides a
-// piece of the read that is not aligned at all -- a fragment too short for an
-// SA, or one dropped below min_mapq -- so the two segments are not adjacent in
-// the derivative and their junction is composite. Real junctions have gaps of
-// a few bp up to ~20 bp (inserted bases at the junction); a gap of ~80 bp hid
-// an unaligned 76 bp piece, and at a limit of 100 that composite junction was
-// emitted as a false breakend.
+// their junction to be considered (see ChainJunction). A larger gap hides an
+// unaligned piece of the read (too short for an SA, or below min_mapq), so the
+// junction is composite. Real junctions have gaps up to ~20 bp.
 constexpr uint CHAIN_MAX_QGAP = 50;
 
 struct SAEntry {
@@ -110,9 +106,7 @@ void Clusterer::run() {
                     extsfs.re, extsfs.qs, extsfs.qe);
       extended_SFSs.push_back(extsfs);
     }
-    // Append, don't prepend: inserting each thread block at the front both
-    // reversed the thread order and shifted the whole (fat) Clip vector every
-    // time -- ~1.9M element moves for 59k clips.
+    // Append: prepending shifts the whole Clip vector for every thread block.
     clips.insert(clips.end(), _p_clips[i].begin(), _p_clips[i].end());
     chain_junctions.insert(chain_junctions.end(), _p_chain[i].begin(),
                            _p_chain[i].end());
@@ -127,13 +121,10 @@ void Clusterer::run() {
   spdlog::info("[CLIP_CHAIN] {} SFS-crossed junctions between supplementary "
                "segments",
                chain_junctions.size());
-  // Canonical order for the clips, established HERE rather than inside
-  // Clipper::call, because the first consumers there are order-sensitive:
-  // remove_duplicates() keeps the FIRST clip of each read name, and combine()
-  // iterates an unordered_map whose bucket order follows the insertion
-  // sequence. Both ran on the raw per-thread concatenation, so the surviving
-  // clip of a read changed with --threads. Total order: Clip::operator<
-  // compares `p` alone (not even the chromosome), so it is not usable here.
+  // Canonical (thread-independent) order for the clips: the first consumers in
+  // Clipper::call are order-sensitive (remove_duplicates() keeps the first clip
+  // per read; combine() iterates an unordered_map filled in input order).
+  // Clip::operator< compares `p` alone, so it is not a total order.
   sort(clips.begin(), clips.end(), [](const Clip &a, const Clip &b) {
     if (a.chrom != b.chrom)
       return a.chrom < b.chrom;
@@ -305,17 +296,12 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
   pair<uint, uint> rclip = make_pair(0, 0);
   int last_pos = 0;
   vector<SFS> local_extended_sfs;
-  // SFSs reaching into the clipped part of the read (one or both boundaries
-  // unplaceable on the primary). An SFS entirely inside a soft clip still has a
-  // placed base on the other side of it, so it lands in the lclip/rclip
-  // branches below, not in UNPLACED. Dropped for the primary, but they may
-  // cross a junction between two supplementary segments (see ChainJunction).
+  // SFSs with one or both boundaries unplaceable on the primary. Dropped for
+  // the primary, but they may cross a junction between two supplementary
+  // segments (see ChainJunction).
   vector<pair<int, int>> unplaced_sfs;
-  // If read is on reverse strand AND SFS coordinates come from FASTA
-  // (forward-strand coordinates), invert them and re-sort by qs so that the
-  // last_pos optimization works correctly. When SFS come from BAM, htslib
-  // already provides the sequence in RC orientation, so coordinates match the
-  // alignment as-is.
+  // SFS coordinates from FASTA are forward-strand: flip them on reverse reads
+  // and re-sort by qs (last_pos relies on it). From BAM they already match.
   vector<SFS> &read_sfss = SFSs->at(qname);
   if (strand == -1 && sfs_from_fasta) {
     int read_len = aln->core.l_qseq;
@@ -482,7 +468,7 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
       ++unknown;
       continue;
     }
-    // FIXME: understand why this is happening (chr16 on full giab genome)
+    // FIXME: understand why this is happening (seen on whole-genome runs)
     if ((uint)prekmer.second > postkmer.second + config->ksize) {
       spdlog::warn("Error on {}. SFS starting at {} (length {})", qname, sfs.qs,
                    sfs.l);
@@ -634,21 +620,12 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     }
   }
 
-  // Fill in this read's junction geometry: dq (inner unaligned query bases) and,
-  // when dq > 0, the inserted bases themselves.
-  //
-  // dq must be computed from query coordinates in the PRIMARY's frame, which is
-  // what sa_qspan_in_primary yields — the Clip constructor's fallback uses the
-  // raw SA CIGAR offsets and is therefore only valid for a same-strand split.
-  //
-  //   left  clip: the clip occupies primary-frame query [0, l);
-  //               the SA covers [span.first, span.second) -> dq = l - span.second
-  //   right clip: the clip occupies [primary_q_end, primary_q_end + l);
-  //               the SA starts at span.first          -> dq = span.first - primary_q_end
-  //
-  // Sign is meaningful and must survive: dq > 0 is novel sequence between the
-  // segments (SVINSLEN/SVINSSEQ), dq < 0 is breakpoint microhomology
-  // (HOMLEN/HOMSEQ, recoverable from the reference so no bases are stored here).
+  // Junction geometry: dq (inner unaligned query bases, in the primary's frame;
+  // the Clip constructor's fallback is only valid for a same-strand split) and,
+  // when dq > 0, the inserted bases.
+  //   left  clip: dq = l - span.second;  right clip: dq = span.first - primary_q_end
+  // dq > 0 is novel sequence (SVINSLEN/SVINSSEQ), dq < 0 is microhomology
+  // (HOMLEN/HOMSEQ, recoverable from the reference).
   auto set_junction = [&](Clip &c, const SAEntry &sa, uint clip_len,
                           bool is_left) {
     auto span = sa_qspan_in_primary(sa);
@@ -671,10 +648,8 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     c.ins_seq = std::move(ins);
   };
 
-  // Pick the SA whose query span is most adjacent to the clip on the read.
-  // For a left clip we match SA's end against primary's aligned start; for a
-  // right clip we match SA's start against primary's aligned end. Tiebreakers
-  // (in order): higher mapq, longer SA reference span.
+  // Pick the SA whose query span is most adjacent to the clip on the read
+  // (ties: higher mapq, then longer SA reference span).
   auto pick_best_sa = [&](uint target, bool match_end) -> int {
     int best = -1;
     long long best_dist = 0;
@@ -786,9 +761,8 @@ Clusterer::get_unique_kmers(const vector<pair<int, int>> &alpairs, const uint k,
   return last_kmer;
 }
 
-/* Sink mask: gate D (REPEATDEPTH) moved upstream of the clustering, see
- * sink.hpp. On when the normal BAM is given and the gates are on; the factor
- * is gate D's. */
+/* Sink mask (gate D applied before clustering, see sink.hpp). Needs the normal
+ * BAM and the gates on. */
 void Clusterer::build_sink_mask(const vector<pair<int, int>> &intervals,
                                 const vector<Hull> &hulls) {
   sink_mask = SinkMask();
@@ -852,18 +826,9 @@ void Clusterer::cluster_by_proximity() {
     return;
   }
 
-  // TOTAL order, not SFS::operator<, which compares (chrom, rs) only. The SFSs
-  // arrive here as the concatenation of the per-thread buffers, so their order
-  // is already a function of --threads; ties under a partial order then came
-  // out arranged by whatever introsort happened to do, and that arrangement
-  // reached the result in two places: the interval anchor `prev_e` below (the
-  // `re` of the FIRST SFS of the interval) and the tie-break of the greedy
-  // agglomerative merge (first minimum in index order). Note stable_sort would
-  // NOT have helped -- it preserves an input order that is itself
-  // thread-dependent. Sorting on the content makes both canonical.
-  // Cost: the tie-break comparisons only run on ties, and the comparator
-  // already compared `chrom` as a string, which dominates.
-  // SFS::operator< is left alone: it is shared with the assembler path, which
+  // Total order on content: SFS::operator< compares (chrom, rs) only, and the
+  // input order depends on --threads. Ties would reach the interval anchor
+  // `prev_e` and the HAC tie-break. SFS::operator< stays as is: the assembler
   // relies on its empty-chrom special case.
   sort(extended_SFSs.begin(), extended_SFSs.end(),
        [](const SFS &a, const SFS &b) {
@@ -941,10 +906,7 @@ void Clusterer::cluster_by_proximity() {
                 extended_SFSs.size() - 1, (extended_SFSs.size() - prev_i));
 
   // Cluster SFS inside each interval: agglomerative clustering on the hulls of
-  // the orig_intervals, see hac.hpp for the rule and hac.cpp for why hac_fast()
-  // gives the output of the original implementation (hac_legacy()).
-  //
-  // Hull of every SFS, computed once (it used to be recomputed for every pair).
+  // the orig_intervals (see hac.hpp). Hulls computed once.
   vector<Hull> hulls(extended_SFSs.size());
   for (size_t j = 0; j < extended_SFSs.size(); ++j) {
     const SFS &sfs = extended_SFSs[j];
@@ -958,9 +920,8 @@ void Clusterer::cluster_by_proximity() {
     hulls[j] = {rs, re};
   }
 
-  // Largest intervals first, handed out dynamically: one large interval no
-  // longer holds a thread while the static chunks behind it wait. Results are
-  // stored per interval, so the output does not depend on the schedule.
+  // Largest intervals first, scheduled dynamically. Results are stored per
+  // interval, so the output does not depend on the schedule.
   vector<size_t> by_size(intervals.size());
   iota(by_size.begin(), by_size.end(), 0);
   stable_sort(by_size.begin(), by_size.end(), [&](size_t a, size_t b) {
@@ -981,10 +942,8 @@ void Clusterer::cluster_by_proximity() {
   // thread-dependent clustering results
   vector<map<pair<int, int>, vector<SFS>>> _interval_sfs_clusters(
       intervals.size());
-  // Distinct HAC clusters of the same interval that share a span land on the
-  // same key below and get merged. Counted, not fixed, so that the effect of
-  // the flatten fix can be measured on its own. Per INTERVAL, not per overlap
-  // component: clusters of two components of an interval can share a span.
+  // Distinct HAC clusters of one interval sharing a span land on the same key
+  // below and get merged; counted for the log.
   vector<size_t> _interval_span_merges(intervals.size(), 0);
   vector<HacStats> _interval_hac(intervals.size());
   vector<double> _interval_secs(intervals.size(), 0.0);
@@ -997,9 +956,7 @@ void Clusterer::cluster_by_proximity() {
     int start_j = intervals[i].first;
     int end_j = intervals[i].second;
 
-    // The SFSs of the interval that survive the sink mask, in index order. The
-    // intervals were built on all SFSs, so an interval that touches no sink
-    // window is clustered exactly as without the mask.
+    // SFSs of the interval that survive the sink mask, in index order.
     vector<int> keep;
     keep.reserve(end_j - start_j + 1);
     for (int j = start_j; j <= end_j; ++j)
@@ -1115,10 +1072,8 @@ void Clusterer::cluster_by_proximity() {
                    masked, extended_SFSs.size(), changed);
     }
   }
-  // Flatten, in interval (= genome) order. Every cluster is kept: the old
-  // chromosome-less (rs, re) map erased a cluster whenever a later interval,
-  // on another chromosome, produced the same span. `old_lost_*` replays that
-  // behaviour only to report what it used to cost.
+  // Flatten, in genome order, keeping every cluster. `old_lost_*` only counts
+  // the clusters a chromosome-less (rs, re) key would have collapsed.
   _p_sfs_clusters.clear();
   map<pair<int, int>, size_t> old_last_size;
   size_t old_lost_clusters = 0, old_lost_sfs = 0, span_merges = 0;
@@ -1166,12 +1121,8 @@ void Clusterer::fill_clusters() {
     bgzf_mt(_p_bam_file[i]->fp.bgzf, 8, 1);
   }
 
-  // Book-keeping counters via reduction, not plain member increments: they were
-  // written from every thread with no synchronisation, so the numbers reported
-  // below drifted from run to run even at identical settings and made runs that
-  // WERE reproducible look like they were not. `small_clusters` alone fires
-  // ~1.5M times, so an atomic on one shared word would bounce a single cache
-  // line across all threads; per-thread private copies cost nothing.
+  // Book-keeping counters via reduction: unsynchronised member increments are
+  // racy, and an atomic would contend on a hot counter.
   size_t n_small = 0, n_unextended = 0, n_small_2 = 0;
 #pragma omp parallel for num_threads(config->threads) schedule(static, 1)       \
     reduction(+ : n_small, n_unextended, n_small_2)

@@ -121,21 +121,14 @@ private:
   bool normal_read_concordant(bam1_t *aln, const string &chrom, const SV &sv,
                               int cl_s, int cl_e, int want, float min_ratio_len,
                               int diff_max, int diff_min_len);
-  // Count primary tumour reads spanning [s, s+len] with a single CIGAR D op
-  // reciprocally overlapping the interval (>= 0.5). These "through-reads" are
-  // minimap2's non-clipped representation of a < ~15 kbp deletion and are
-  // read-disjoint from the split (clipped) reads (Mode B clip rescue).
+  // Count primary tumour reads with a single CIGAR D op reciprocally
+  // overlapping [s, s+len] (>= 0.5): the non-clipped reads of a deletion,
+  // disjoint from the split reads (Mode B clip rescue).
   uint count_through_del_reads(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
                                const string &chrom, uint s, uint len);
-  // Reads that cross the junction (chrom:p <-> sa_chrom:sa_pos) but reach
-  // chrom:p as a hard-clipped SUPPLEMENTARY alignment, so they never produced a
-  // Clip and are missing from the clip weight. Counted on the PARTNER locus,
-  // where they do appear, by reading their SA tag back. `exclude` holds the read
-  // names already in the cluster, so nothing is counted twice.
-  // A candidate templated fragment: a locus on ANOTHER contig that reads at a
-  // called deletion's breakpoints reach through their SA tag. `block` is the
-  // reference span the SA CIGAR matches, i.e. the fragment length, and the
-  // fragment occupies [pos, pos+block). See doc/templated_insertions.md.
+  // A candidate templated fragment: a locus on another contig that reads at a
+  // deletion's breakpoints reach through their SA tag. It occupies
+  // [pos, pos+block), block being the reference span of the SA CIGAR.
   struct SAFragment {
     string chrom;
     uint pos;
@@ -143,12 +136,14 @@ private:
     uint nreads;
     bool reverse; // inverted with respect to the host record
   };
-  // Cross-contig SA groups seen within `pad` of either breakpoint of the
-  // deletion chrom:[s,e]. Grouped by (contig, pos within tol, strand relative
-  // to the host record) and counted by distinct read name.
+  // Cross-contig SA groups near either breakpoint of deletion chrom:[s,e],
+  // grouped by (contig, pos within tol, relative strand), counted by read name.
   vector<SAFragment> collect_sa_fragments(samFile *bam, hts_idx_t *idx,
                                           bam_hdr_t *hdr, const string &chrom,
                                           uint s, uint e);
+  // Reads crossing the junction that reach chrom:p only as a hard-clipped
+  // supplementary (so they produced no Clip), counted on the partner locus via
+  // their SA tag. `exclude`: read names already in the cluster.
   uint count_partner_sa_reads(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
                               const string &sa_chrom, uint sa_pos,
                               uint sa_ref_len, const string &back_chrom,

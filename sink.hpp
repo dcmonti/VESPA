@@ -11,32 +11,19 @@
 
 using namespace std;
 
-// Mask of mismapping sinks: gate D (REPEATDEPTH, Caller::apply_gates) moved
-// upstream of the SFS clustering.
-//
-// Where the NORMAL piles up many times its usual depth (a satellite collapsed
-// in the reference) no call is trustworthy, and gate D already flags such calls
-// as REPEATDEPTH -- but only after the clustering, whose cost there is out of
-// all proportion: a single ~20 kb interval can hold hundreds of thousands of
-// SFSs.
-// The mask drops those SFSs before the HAC. Gate D stays where it is.
-//
+// Mask of mismapping sinks: gate D (REPEATDEPTH, Caller::apply_gates) applied
+// before the SFS clustering. Where the normal piles up many times its usual
+// depth (e.g. a satellite collapsed in the reference) no call is trustworthy,
+// and the HAC cost there explodes. Gate D itself stays in place.
 // - Reference depth: median normal depth at SINK_POSITIONS random autosomal
-//   positions (fixed seed, so the same positions on every run), outside N bases
-//   and the --bed-exclusion regions.
-// - Sinks: only intervals with at least SINK_MIN_SFS SFSs are examined (a sink
-//   is, by construction, where SFSs pile up; the threshold bounds the cost and
-//   is not a filter). They are cut in SINK_WIN-bp windows aligned on the
-//   genome; a window is a sink if the normal depth at its centre is above
-//   gate_depth_factor x the reference depth, the test of gate D.
-// - Depth everywhere counts the reads gate D counts in n_exam: primary
-//   alignments (no secondary, supplementary, unmapped) with MAPQ >= --min-mapq
-//   that span the position.
+//   positions (fixed seed), outside N bases and --bed-exclusion regions.
+// - Sinks: intervals with >= SINK_MIN_SFS SFSs (bounds the cost, not a filter)
+//   are cut in genome-aligned SINK_WIN-bp windows; a window is a sink if the
+//   normal depth at its centre exceeds gate_depth_factor x the reference depth.
+// - Depth counts the reads of n_exam: primary, MAPQ >= --min-mapq, spanning.
 static const int SINK_WIN = 1000;
-// 2,000 positions: each is a random read on the BAM, and 10,000 cost 130-160 s
-// on a cold NFS cache. The median of ~2,000 depths is within about 1x of the
-// genome-wide one, i.e. within ~10 reads of the sink threshold at factor 10,
-// against sinks hundreds of reads deep.
+// Each position is a random BAM access; the median of ~2,000 depths is within
+// ~10 reads of the threshold at factor 10, against sinks hundreds deep.
 static const int SINK_POSITIONS = 2000;
 static const size_t SINK_MIN_SFS = 1000;
 static const unsigned long long SINK_SEED = 20261112ULL;

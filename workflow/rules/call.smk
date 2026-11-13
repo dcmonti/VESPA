@@ -3,9 +3,9 @@
 #
 # The normal EC alignments feed the in-call germline filter and the post-call
 # gates (FILTER GERMLINE, LOWPOWER, POLYNORMAL, REPEATDEPTH); call.min_vaf > 0
-# adds FILTER LOWVAF. HP tags, when
-# present, are read from the tumor BAM for the per-haplotype split before POA,
-# and from both BAMs by the gates.
+# (default 0.05) adds FILTER LOWVAF. HP tags, when present, are read from the
+# tumor BAM for the per-haplotype split before POA, and from both BAMs by the
+# gates.
 # ============================================================
 
 
@@ -28,7 +28,9 @@ rule call:
         weight=CALL["min_cluster_weight"],
         min_len=CALL["min_sv_length"],
         mapq=CALL["min_mapq"],
-        # passed only when set, so that a vespa older than --min-vaf still runs
+        # --min-cluster-weight is always passed, and given alone it switches the
+        # VAF threshold off: min_vaf: 0 is the read-count rule, and a vespa
+        # older than --min-vaf still runs with it.
         min_vaf=f"--min-vaf {CALL['min_vaf']}" if float(CALL["min_vaf"]) > 0 else "",
         clipped="--clipped --no-clipped-fallback" if CALL["clipped"] else "",
         noht="--noht" if CALL["noht"] else "",

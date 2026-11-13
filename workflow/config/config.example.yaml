@@ -106,15 +106,16 @@ search:
 
 # ---- vespa call -----------------------------------------------------------
 call:
-  # Minimum number of tumor reads supporting a call: higher values increase
-  # precision at the cost of recall.
-  min_cluster_weight: 5
+  # Tumor support of a call. By default at least 3 reads AND a tumor VAF
+  # (INFO/VAF) of at least 0.05: PASS calls below the VAF threshold are
+  # flagged LOWVAF. With min_vaf: 0 the read count alone decides, and
+  # min_cluster_weight is then the precision/recall knob (e.g. 5 or 8).
+  # The VAF is in the VCF either way, so the threshold can also be applied
+  # afterwards with bcftools.
+  min_cluster_weight: 3
+  min_vaf: 0.05
   min_sv_length: 50
   min_mapq: 60
-  # Flag as LOWVAF the PASS calls whose tumor VAF (INFO/VAF) is below this;
-  # 0 disables it. The VAF is in the VCF either way, so the threshold can also
-  # be applied afterwards with bcftools.
-  min_vaf: 0
   # Also call from clipped alignments with SA tags (needed for INV, BND and
   # large DUP); paired-clip calls without SA are always disabled.
   clipped: true

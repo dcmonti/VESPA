@@ -163,6 +163,8 @@ void Configuration::parse(int argc, char **argv) {
     gate_conf = results["gate-conf"].as<float>();
   if (results.count("min-vaf"))
     min_vaf = results["min-vaf"].as<float>();
+  else if (results.count("min-cluster-weight"))
+    min_vaf = 0; // read-count rule alone, see min_vaf in config.hpp
   if (results.count("no-germline-diff") && results["no-germline-diff"].as<bool>())
     germline_diff = false;
   // diploid_poa, germline_realign and require_sfs_overlap now default to ON.

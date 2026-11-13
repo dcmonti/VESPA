@@ -7,10 +7,8 @@
 // Defined with the BND pairing, below Caller::run().
 static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed);
 
-// Count primary tumour reads that represent a deletion [s, s+len] as a single
-// CIGAR D op reciprocally overlapping the interval by >= 0.5. These "through"
-// reads are minimap2's non-clipped representation of a < ~15 kbp deletion and
-// are disjoint from the split (clipped) reads of the same event (Mode B).
+// Primary tumour reads carrying [s, s+len] as one CIGAR D op (reciprocal
+// overlap >= 0.5): disjoint from the split reads of the same event (Mode B).
 uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
                                      bam_hdr_t *hdr, const string &chrom, uint s,
                                      uint len) {
@@ -53,20 +51,16 @@ uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
   return count;
 }
 
-// Tolerance, in bp, when matching an SA entry back to the candidate breakend.
-// The clip cluster key and an SA start differ by the usual aligner jitter plus
-// whatever the cluster radius folded in; 500 is well inside the distance to any
+// Tolerance (bp) matching an SA entry back to the candidate breakend: covers
+// aligner jitter plus the cluster radius, well below the distance to any
 // unrelated junction.
 static const int PARTNER_SA_TOL = 500;
-// Templated-insertion reclassification (see the block in Caller::run).
-// MIN_DEL_LEN: below this a "deletion" is too short for the replaced-segment
-//   reasoning to mean anything.
-// MIN_READS: a true fragment can be carried by as few as 2 reads out of more
-//   than a hundred, while deletions with any unexplained cross-contig group at
-//   all are rare. 2 relies on that cleanliness and should be re-measured on
-//   samples of a different kind.
+// Templated-insertion reclassification (see Caller::run).
+// MIN_DEL_LEN: shorter "deletions" are too short to reason about.
+// MIN_READS: a true fragment can have as few as 2 reads, and deletions with any
+//   cross-contig group are otherwise rare.
 // MAX_FRAG_RATIO: the fragment must be at least this many times shorter than
-//   the deletion it sits in.
+//   the deletion.
 static const uint TEMPL_MIN_DEL_LEN = 200;
 static const uint TEMPL_MIN_READS = 2;
 static const uint TEMPL_MAX_FRAG_RATIO = 4;
@@ -90,14 +84,9 @@ static uint sa_cigar_ref_span(const char *cig, const char *end) {
   return span;
 }
 
-// Cross-contig SA groups at a called deletion's breakpoints. Both breakpoints
-// are scanned because the two ends of a templated fragment attach one to each,
-// and a read crossing either junction reports the same SA segment.
-//
-// Tolerance is deliberately tight (PARTNER_SA_TOL/5): two DISTINCT templated
-// insertions a few kb apart (5-30 kb) are a real configuration, and a long
-// read crossing both reports both fragments. Grouping them together would merge two
-// separate events.
+// Cross-contig SA groups at both breakpoints of a called deletion (each end of
+// a templated fragment attaches to one). Tolerance is tight (PARTNER_SA_TOL/5)
+// so two distinct fragments a few kb apart, both on one read, stay separate.
 vector<Caller::SAFragment>
 Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
                              const string &chrom, uint s, uint e) {
@@ -151,16 +140,9 @@ Caller::collect_sa_fragments(samFile *bam, hts_idx_t *idx, bam_hdr_t *hdr,
           break;
         if (rname != chrom && pos > 0) {
           const uint span = sa_cigar_ref_span(c3 + 1, c4);
-          // The bucket is ONLY for grouping: the reported position must be
-          // the real one, otherwise the mate comes out shifted by half a
-          // bucket and the emitted geometry is not the one in the reads.
-          //
-          // Strand RELATIVE to this record, not the SA's absolute one: the same
-          // fragment carried by reads of both orientations reports opposite SA
-          // strands, and keying on the absolute one split it into two groups
-          // that tripped the abstention (e.g. 2+2 reads).
-          // It is also what the consumer means: f.reverse = inverted with
-          // respect to the host, same_strand = !f.reverse.
+          // The bucket is only for grouping; the real position is reported.
+          // Strand is relative to this record: reads of both orientations
+          // report opposite absolute SA strands for the same fragment.
           const bool flip = rev != ((aln->core.flag & BAM_FREVERSE) != 0);
           auto key = make_tuple(rname, (uint)(pos / tol) * (uint)tol, flip);
           auto &g = groups[key];
@@ -202,14 +184,12 @@ uint Caller::count_partner_sa_reads(samFile *bam, hts_idx_t *idx,
   if (!it)
     return 0;
   bam1_t *aln = bam_init1();
-  // Dedup by name: one read can have several records over the partner segment
-  // (primary plus supplementaries) and must count once.
+  // Dedup by name: a read may have several records over the partner segment.
   unordered_set<string> seen;
   while (sam_itr_next(bam, it, aln) >= 0) {
     if (aln->core.flag & (BAM_FUNMAP | BAM_FSECONDARY | BAM_FDUP))
       continue;
-    // SUPPLEMENTARY is deliberately NOT skipped: those are exactly the records
-    // this rescue exists to find.
+    // Supplementaries are kept: they are what this rescue looks for.
     if (aln->core.qual < config->min_mapq)
       continue;
     const char *qname = bam_get_qname(aln);
@@ -246,9 +226,8 @@ uint Caller::count_partner_sa_reads(samFile *bam, hts_idx_t *idx,
   return count;
 }
 
-// Comma-separated read names of `src` appended to `dst`, skipping the ones
-// already there. dst keeps its order and src's new names follow in src's order,
-// so the result is a function of the two inputs only.
+// Append src's comma-separated read names not already in dst, keeping both
+// orders (deterministic).
 static void union_names(string &dst, const string &src) {
   unordered_set<string> have;
   size_t b = 0;
@@ -279,10 +258,8 @@ static void union_names(string &dst, const string &src) {
 
 static size_t count_names(const string &names);
 
-// `names` (reads of a chain junction group) join sv's supporting
-// reads (READS and SA_READS, as a chain BND lists them). WEIGHT grows by the
-// number of those reads NOT already supporting sv, so a read is counted once.
-// Returns that number.
+// Add a chain junction group's reads to sv's READS and SA_READS; WEIGHT grows
+// by (and the function returns) the number of reads new to sv.
 static uint add_chain_support(SV &sv, const vector<string> &names) {
   string joined;
   for (const string &n : names)
@@ -299,9 +276,7 @@ static uint add_chain_support(SV &sv, const vector<string> &names) {
   return n_new;
 }
 
-// The reads of `d` (READS and SA_READS) join sv's, each list into its own.
-// WEIGHT grows by the reads NOT already supporting sv, so a read is counted
-// once. Returns that number.
+// Same for d's READS and SA_READS, each into its own list.
 static uint add_record_support(SV &sv, const SV &d) {
   string all = sv.reads;
   union_names(all, sv.sa_reads);
@@ -329,18 +304,9 @@ static size_t count_names(const string &names) {
   return u.size();
 }
 
-// TOTAL order on calls. SV::operator< compares (chrom, s) only, so every
-// same-position call was a tie and std::sort arranged the ties according to the
-// input permutation -- which is the per-thread concatenation below, i.e. a
-// function of --threads. Two consumers read that arrangement: clean_dups(),
-// which only ever compares a call with its IMMEDIATE predecessor, and
-// filter_sv_chains(), which walks neighbours.
-//
-// Ordering on (refall, altall) before the rest is what clean_dups() needs: it
-// matches on (chrom, s, refall, altall), so under this order true duplicates
-// are adjacent BY CONSTRUCTION. Previously they were removed only when chance
-// happened to place them next to each other, so clean_dups() was also missing
-// duplicates, not just behaving non-reproducibly.
+// Total order on calls, so output does not depend on --threads (SV::operator<
+// compares only (chrom, s)). (refall, altall) come early so the duplicates
+// clean_dups() matches on (chrom, s, refall, altall) are adjacent.
 static bool sv_total_order(const SV &a, const SV &b) {
   if (a.chrom != b.chrom)
     return a.chrom < b.chrom;
@@ -356,21 +322,9 @@ static bool sv_total_order(const SV &a, const SV &b) {
     return a.l < b.l;
   if (a.e != b.e)
     return a.e < b.e;
-  // Beyond this point the two records describe the SAME event, called from two
-  // different haplotype subclusters of the same cluster: same geometry, same
-  // alleles, different supporting reads. clean_dups() keeps whichever comes
-  // first, so without a tie-break here the survivor was still chosen by the
-  // arrangement of the input, and the kept record (e.g. WEIGHT=22 from H1 or
-  // WEIGHT=7 from H2) changed with --threads.
-  //
-  // WEIGHT DESCENDING is therefore not just a tie-break, it is a choice: of two
-  // records for one event, keep the better-supported one. `reads` (the list of
-  // supporting read names) closes the order for good, since two genuinely
-  // distinct subclusters cannot share it.
-  //
-  // The choice is not "keep one" in full: clean_dups() merges the duplicates
-  // into the first record, whose reads become the union of theirs. The order
-  // decides which record's other fields survive.
+  // Same event from two haplotype subclusters. clean_dups() merges duplicates
+  // into the first, so WEIGHT descending keeps the better-supported record's
+  // fields; `reads` closes the order.
   if (a.w != b.w)
     return a.w > b.w;
   if (a.cov != b.cov)
@@ -386,6 +340,12 @@ static bool sv_total_order(const SV &a, const SV &b) {
 
 void Caller::run() {
   config = Configuration::getInstance();
+  if (config->min_vaf > 0)
+    spdlog::info("Tumour support: >= {} reads and VAF >= {} (FILTER LOWVAF)",
+                 config->min_cluster_weight, config->min_vaf);
+  else
+    spdlog::info("Tumour support: >= {} reads, no VAF threshold",
+                 config->min_cluster_weight);
 
   // load reference genome and SFS
   load_chromosomes(config->reference);
@@ -496,22 +456,14 @@ void Caller::run() {
     // Per-chromosome interval trees: ensures clips on chrom A cannot be
     // filtered/paired against SVs on chrom B that share a coordinate.
     unordered_map<string, interval_tree_t<int>> vartrees;
-    // calltrees carries the POA calls alone. vartrees keeps holding both (the
-    // exclusion is unchanged); the split exists so the filter can say whether a
-    // dropped clip sat next to a CALL -- whose reads support an event we report
-    // and are being discarded rather than pooled -- or next to a germline
-    // region, where dropping is right. Merged in one tree the two are
-    // indistinguishable, and germline regions outnumber calls ~15 to 1.
+    // calltrees holds the POA calls alone (vartrees holds calls and germline
+    // regions), so the clipper can tell a clip dropped next to a call, whose
+    // reads support it, from one dropped next to a germline region.
     unordered_map<string, interval_tree_t<int>> calltrees;
     for (const auto &sv : svs) {
-      // An insertion consumes no reference, so sv.e == sv.s and the window is
-      // only +-1000 around POS. The SAME event reported as a tandem duplication
-      // puts its second breakpoint SVLEN away: above ~1 kb that falls outside,
-      // the clip survives the exclusion, and the event is emitted twice. The two
-      // records share NO supporting read, because the calling paths partition
-      // them: a read either spans the insertion as a CIGAR I or is split at the
-      // breakpoint, never both, so neither record looks anomalous on its own.
-      // Padding by the insertion length covers the second breakpoint too.
+      // Pad an INS by its length: the same event seen by split reads as a
+      // tandem duplication has its second breakpoint SVLEN away, and would
+      // otherwise be emitted again from the clips.
       const int pad = (sv.type == "INS") ? abs(sv.l) : 0;
       vartrees[sv.chrom].insert({sv.s - 1000, sv.e + pad + 1000});
       calltrees[sv.chrom].insert({sv.s - 1000, sv.e + pad + 1000});
@@ -529,13 +481,9 @@ void Caller::run() {
     for (const auto &rows : clipper._p_eval)
       _prov.insert(_prov.end(), rows.begin(), rows.end());
     // Clips dropped next to a POA call ("donors") are often the split reads of
-    // that very event: a read either crosses a breakpoint in one alignment
-    // (POA evidence) or is split there (clip evidence). A donor record of the
-    // same type whose two ends match the call's two ends within DUP_TOL (and,
-    // for an insertion, whose length matches within min_ratio) gives the call
-    // its reads: union, WEIGHT grows by the reads not already supporting it.
-    // Every matching donor contributes, so the result does not depend on the
-    // order of either list.
+    // that event. A same-type donor whose ends match the call's within DUP_TOL
+    // (and, for INS, length within min_ratio) adds its reads to the call. All
+    // matching donors contribute, so the result is order-independent.
     {
       const long DUP_TOL = 200; // as the chain-junction duplicate check
       vector<SV> donors;
@@ -594,10 +542,9 @@ void Caller::run() {
                          clipper._p_svs[i].end());
     }
     spdlog::info("Predicted {} SVs from clipped alignments", s);
-    // Mode B: cross-path rescue. A deletion shorter than ~15 kbp is split by
-    // minimap2 between clips (SA) and through-reads (a single D op); the clip
-    // pooling sees only the clips. Add the read-disjoint through-reads counted
-    // directly on the tumour BAM so a fragmented event can still clear the gate.
+    // Mode B: a deletion's reads are split between clips (SA) and through-reads
+    // (one D op); clip pooling sees only the former. Add the disjoint
+    // through-reads counted on the tumour BAM before gating.
     if (!clipper.prov_dels.empty() && !config->bam.empty()) {
       samFile *bam = hts_open(config->bam.c_str(), "r");
       hts_idx_t *idx = bam ? sam_index_load(bam, config->bam.c_str()) : nullptr;
@@ -614,11 +561,8 @@ void Caller::run() {
                             (pc.clip_w + n_through >= config->min_cluster_weight ? "1" : "0"));
           if (pc.clip_w + n_through < config->min_cluster_weight)
             continue;
-          // Germline veto. A deletion also spanned by through-reads in the
-          // normal contigs is germline. The SA-based clipped germline filter
-          // (is_germline_breakend) is blind to it — through-reads carry no
-          // split — so check the normal's CIGAR D ops the same way we counted
-          // the tumour's. Uses the already-open normal-contigs handles.
+          // Germline veto: through-reads in the normal (invisible to the
+          // SA-based is_germline_breakend) make the deletion germline.
           if (_p_normal_bam &&
               count_through_del_reads(_p_normal_bam[0], _p_normal_idx[0],
                                       _p_normal_hdr[0], pc.chrom, pc.s,
@@ -652,17 +596,11 @@ void Caller::run() {
       if (bam) hts_close(bam);
     }
 
-    // Sub-threshold BND rescue. A breakend whose clip weight misses the gate can
-    // still be crossed by reads that reach the locus as a HARD-CLIPPED
-    // SUPPLEMENTARY: those never become a Clip, so the clip weight
-    // systematically undercounts the junction. They are visible on the PARTNER
-    // locus, where the same reads carry an SA pointing back here, so that is
-    // where we count them. Read-disjoint from the cluster by construction
-    // (`exclude`), so the sum is honest evidence and not a relaxed threshold.
-    //
-    // This is the only way to reach this class of event: a short inserted
-    // fragment is always a supplementary and never a primary with soft clips, so
-    // it yields no clip cluster for the reciprocal BND pooling to pool with.
+    // Sub-threshold BND rescue. Reads reaching the locus as a hard-clipped
+    // supplementary never become a Clip, so the clip weight undercounts the
+    // junction. Count them on the partner locus via their SA tag, excluding
+    // the cluster's reads. Only way to call a short inserted fragment, which is
+    // always a supplementary and yields no clip cluster.
     if (!clipper.prov_bnds.empty() && !config->bam.empty()) {
       samFile *bam = hts_open(config->bam.c_str(), "r");
       hts_idx_t *idx = bam ? sam_index_load(bam, config->bam.c_str()) : nullptr;
@@ -681,8 +619,7 @@ void Caller::run() {
                             (bc.clip_w + n_sup >= config->min_cluster_weight ? "1" : "0"));
           if (bc.clip_w + n_sup < config->min_cluster_weight)
             continue;
-          // Germline veto, as in Mode B: the same junction supported in the
-          // normal is germline. Counted the same way, on the normal's handles.
+          // Germline veto, as in Mode B, counted the same way on the normal.
           if (_p_normal_bam &&
               count_partner_sa_reads(_p_normal_bam[0], _p_normal_idx[0],
                                      _p_normal_hdr[0], bc.sa_chrom, bc.sa_pos,
@@ -695,9 +632,7 @@ void Caller::run() {
           }
           SV sv("BND", bc.chrom, bc.pos, bc.refbase, bc.alt,
                 bc.clip_w + n_sup, 0, 0, 0, true, 0);
-          // Same junction detail a directly emitted BND now carries. Done here
-          // rather than in Clipper because the SV only exists once the rescue
-          // has decided the weight.
+          // Same junction detail as a directly emitted BND.
           if (bc.dq > 0) {
             sv.ins_len = bc.dq;
             sv.ins_seq = bc.ins_seq;
@@ -725,16 +660,9 @@ void Caller::run() {
       if (bam) hts_close(bam);
     }
     // Junctions between two supplementary segments (see ChainJunction), which
-    // no clip can represent. Aggregated per breakend pair, gated on the number
-    // of distinct reads, and emitted as ONE breakend: pair_bnd_mates() builds
-    // the mate, or pairs it with the record of the other side if one exists.
-    // The BED/N exclusion and the germline check below apply as to every
-    // clipped call.
-    //
-    // A junction already represented by a call is skipped: most such
-    // junctions above the gate are events called from their other side,
-    // several of them as INV/DEL/DUP, where a BND would be a second record for
-    // the same event.
+    // no clip can represent. Aggregated per breakend pair, gated on distinct
+    // reads, emitted as one breakend (pair_bnd_mates() adds the mate). A
+    // junction already represented by a call is skipped.
     if (!C.chain_junctions.empty()) {
       const uint TOL = 50;       // breakend aggregation, as the SA vote key
       const long DUP_TOL = 200;  // same event as an existing call
@@ -792,18 +720,13 @@ void Caller::run() {
       uint emitted = 0, dup = 0, low = 0;
       vector<SV> chain_svs;
       vector<pair<string, long>> ends;
-      // A chain group that matches records already there (POA
-      // calls, clipped calls, and the clipper's sub-threshold candidates) adds
-      // its reads to EVERY one of them, before and whatever the group's own
-      // gate: a junction seen through chain reads and through clips is one
-      // event, and its support is the union. The sub-threshold candidates that
-      // clear the gate with those reads are promoted after the loop. The match
-      // rule is the one of the old duplicate check (both ends within DUP_TOL).
+      // A chain group whose two ends match (within DUP_TOL) existing records
+      // (POA, clipped, sub-threshold candidates) adds its reads to each of
+      // them, regardless of its own gate: one event, union of support.
+      // Sub-threshold candidates that then clear the gate are promoted.
       vector<SV> sub_svs;
       vector<uint> sub_eff;
-      // Ends of every record, sorted by (chrom, pos): the lookup must not scan
-      // all records for each of the ~2,000 groups (tens of thousands of
-      // sub-threshold candidates).
+      // Ends of every record, sorted by (chrom, pos) for a windowed lookup.
       struct EndRef {
         string chrom;
         long pos;
@@ -923,15 +846,10 @@ void Caller::run() {
       spdlog::info("[CLIP_CHAIN] {} junction groups: {} emitted, {} already "
                    "called, {} below min_cluster_weight",
                    aggs.size(), emitted, dup, low);
-      // Promote the sub-threshold candidates the chain reads lifted over the
-      // gate, on both weights the clipper gates on. A candidate that is
-      // already a record (a POA or clipped call of the same type whose two
-      // ends match the candidate's two ends one to one, within DUP_TOL) is
-      // not promoted: the chain group gave its reads to that record too, and
-      // promoting the candidate would write the same event twice. One to
-      // one, because a short event can have both ends near ONE end of a
-      // longer record (a small INV at the start of a large one), and that is
-      // a different event. Same rule against the candidates already promoted.
+      // Promote the sub-threshold candidates the chain reads lifted over both
+      // clipper gates, unless a same-type record (or an already promoted
+      // candidate) matches both ends one to one within DUP_TOL. One to one:
+      // a short event with both ends near one end of a longer record differs.
       vector<pair<string, long>> sends, pends;
       string sub_type;
       vector<size_t> promoted_idx;
@@ -1000,10 +918,9 @@ void Caller::run() {
                    matched_groups, added_reads, promoted, sub_svs.size(),
                    already);
     }
-    // Deduplicate clipped SVs by reciprocal overlap (RO >= 0.9).
-    // Left-clip and right-clip SA paths independently call the same large
-    // deletion from opposite breakpoints; RO with max() denominator merges
-    // them while preserving truly distinct events of different sizes.
+    // Deduplicate clipped SVs by reciprocal overlap (RO >= 0.9, max()
+    // denominator): left- and right-clip paths call the same event from
+    // opposite breakpoints.
     sort(clipped_svs.begin(), clipped_svs.end(), sv_total_order);
     vector<bool> suppressed(clipped_svs.size(), false);
     for (size_t i = 0; i < clipped_svs.size(); i++) {
@@ -1017,10 +934,8 @@ void Caller::run() {
         int isect = max(0, min(a.s + la, b.s + lb) - max(a.s, b.s));
         double ro = (double)isect / max(la, lb);
         if (ro >= 0.9) {
-          // The survivor also takes the suppressed copy's
-          // reads (union), so the two sides of a junction emitted by the two
-          // clip loops end in one record with both read sets. WEIGHT stays
-          // the survivor's: equal copies of one pooled event carry the same.
+          // The survivor takes the union of reads; WEIGHT stays the
+          // survivor's (copies of one pooled event carry the same).
           if (b.w > a.w) {
             union_names(clipped_svs[j].reads, a.reads);
             union_names(clipped_svs[j].sa_reads, a.sa_reads);
@@ -1034,22 +949,18 @@ void Caller::run() {
         }
       }
     }
-    // Two passes: first keep the records that survive every filter, then link
-    // the BND mates among the SURVIVORS, then print. Linking before filtering
-    // would let a MATEID name a record that is dropped a few lines later.
+    // Filter first, then link BND mates among the survivors, so no MATEID
+    // names a dropped record.
     vector<SV> kept;
     vector<SV> germline_bnds;
     for (size_t i = 0; i < clipped_svs.size(); i++) {
       const SV &sv = clipped_svs[i];
       if (suppressed[i]) continue;
-      // BND breakends have no meaningful length (l == 0); exempt them from the
-      // min_sv_length filter, otherwise every translocation is silently dropped.
+      // BNDs have l == 0: exempt from min_sv_length.
       if (sv.type == "BND" || abs(sv.l) >= (int)config->min_sv_length) {
         if (excluded_by_bed_or_N(sv)) continue;
-        // Germline filter on every clipped event. Clipped calls come from a
-        // read split (clip+SA), so the germline signal is a normal contig split
-        // the same way — checked via the contigs' SA, not CIGAR I/D ops.
-        // Serial loop → t=0.
+        // Clipped calls come from split reads, so check for a normal split the
+        // same way (SA, not CIGAR I/D). Serial loop -> t=0.
         if (_p_normal_bam && is_germline_breakend(sv, 0)) {
           if (!config->call_provenance.empty())
             _prov.push_back("DISCARD\tgermline\t" + sv.idx + "\t" + sv.prov);
@@ -1067,34 +978,19 @@ void Caller::run() {
       spdlog::info("[BND] {} breakends dropped with their germline mate.", n);
     }
     // ---- Templated-insertion reclassification -------------------------------
-    // A short fragment copied from a third locus and spliced into a junction is
-    // reported by the POA path as a plain DELETION of the replaced segment: the
-    // fragment is too short to survive into the consensus, so what is left is the
-    // loss of the host sequence (e.g. ~120 bp of another chromosome in place of
-    // ~4.5 kb, called as a ~4.5 kb DEL).
-    //
-    // The reads know better: a handful of them split across the fragment and
-    // carry it as an SA. One SA segment is enough, because the fragment's two
-    // ENDS are the two breakends of the event.
-    //
-    // THE HARD PART IS NOT FINDING A FRAGMENT, IT IS PICKING THE RIGHT ONE.
-    // The strongest cross-contig group can be the wrong one: when a
-    // NEIGHBOURING templated insertion sits 5-30 kb away, 20 kb reads crossing
-    // it reach into these windows, and its fragment can show up from both
-    // breakpoints with more reads than the fragment of this deletion. Both
-    // fragments are real; only one belongs to this deletion. Counting cannot
-    // separate them. What separates them is that the neighbour's fragment is
-    // ALREADY ACCOUNTED FOR by two emitted breakends, and this one by nothing:
-    // evidence that already has an owner must not be re-attributed.
+    // A short fragment from another locus spliced into a junction is called by
+    // the POA path as a DEL of the replaced segment (the fragment does not
+    // survive into the consensus). Reads split across it carry it as an SA,
+    // whose two ends are the event's two breakends; the DEL is replaced by them.
+    // A neighbouring templated insertion can show up with more reads, so a
+    // fragment already owned by emitted breakends is never re-attributed.
     if (!config->bam.empty()) {
       samFile *bam = hts_open(config->bam.c_str(), "r");
       hts_idx_t *idx = bam ? sam_index_load(bam, config->bam.c_str()) : nullptr;
       bam_hdr_t *hdr = bam ? sam_hdr_read(bam) : nullptr;
       if (bam && idx && hdr) {
-        // Loci already explained: every mate anchor of a breakend that will
-        // actually be EMITTED. `kept` and not `clipped_svs`: a breakend dropped
-        // as germline or lost to the reciprocal-overlap dedup does not own
-        // anything, because it is not part of the answer.
+        // Mate anchors of the breakends that will be emitted (`kept`, not
+        // `clipped_svs`: dropped breakends own nothing).
         vector<pair<string, long>> owned;
         for (const SV &sv : kept) {
           if (sv.type != "BND")
@@ -1129,10 +1025,8 @@ void Caller::run() {
             // comparable or larger block is a different rearrangement.
             if (f.block == 0 || f.block * TEMPL_MAX_FRAG_RATIO >= dlen)
               continue;
-            // An owning breakend's mate sits at EITHER end of the fragment
-            // (bnd_alt picks sa_pos or sa_last by side and strand), so test
-            // the whole segment, not just its start: with a block longer than
-            // the tolerance, a mate on the far end went unrecognised.
+            // An owner's mate can sit at either end of the fragment (bnd_alt
+            // picks sa_pos or sa_last), so test the whole segment.
             const long f_far = (long)f.pos + (long)f.block - 1;
             bool has_owner = false;
             for (const auto &o : owned)
@@ -1155,8 +1049,7 @@ void Caller::run() {
             continue;
           }
           const SAFragment &f = keep[0];
-          // Germline veto, as everywhere else: a junction the normal also shows
-          // is not somatic.
+          // Germline veto: the normal shows the same junction.
           if (_p_normal_bam &&
               count_partner_sa_reads(_p_normal_bam[0], _p_normal_idx[0],
                                      _p_normal_hdr[0], f.chrom, f.pos, f.block,
@@ -1181,7 +1074,7 @@ void Caller::run() {
           // breakend, which is what the deletion start is) takes
           // same_strand ? "[" : "]", a LEFT clip (the deletion end) takes
           // same_strand ? "]" : "[". Emitting the same bracket on both sides
-          // makes one of the two breakends unmatchable, because truvari
+          // makes one of the two breakends unmatchable for a comparison that
           // requires position AND direction to agree: one side of the event
           // matched and the other was missed.
           const bool same_strand = !f.reverse;
@@ -1205,9 +1098,7 @@ void Caller::run() {
           SV b("BND", sv.chrom, pos_e, rb_e,
                brk_e + f.chrom + ":" + to_string(mate_e) + brk_e + rb_e,
                sv.w, 0, 0, 0, true, 0);
-          // sv.reads is the already-joined string, not the vector add_reads()
-          // builds: copy it across so the two breakends carry the deletion's
-          // supporting reads verbatim.
+          // Copy the deletion's already-joined read strings verbatim.
           a.reads = sv.reads;
           b.reads = sv.reads;
           a.sa_reads = sv.sa_reads;
@@ -1245,13 +1136,9 @@ void Caller::run() {
       if (bam) hts_close(bam);
     }
 
-    // Deferred POA output: now that `svs` is final, write it, then the clipped
-    // records, preserving the original order.
-    //
-    // The breakends the templated-insertion reclassification put into `svs`
-    // join the clipped ones, so that all BNDs are paired in one list: a mate is
-    // looked for among every breakend that is written, not only those of the
-    // same phase. They pass the exclusion write_vcf() would have applied.
+    // Deferred POA output, then the clipped records. Breakends from the
+    // templated-insertion step move to `kept`, so all BNDs are paired in one
+    // list (after the exclusion write_vcf() would have applied).
     {
       vector<SV> poa;
       poa.reserve(svs.size());
@@ -1302,10 +1189,10 @@ void Caller::run() {
 //     A: t]p]   <->   B: t]a]        A: [p[t   <->   B: [a[t
 //
 // i.e. the mate is a LEFT breakend (ALT opens with the bracket) iff A's bracket
-// is '[', and its bracket is '[' iff A is a left breakend. Consumers such as
-// Minda pair two records only when the coordinates are exactly reciprocal, and
-// fall back to reading each record as an event of its own otherwise, so a
-// junction written with a 1 bp disagreement is counted twice.
+// is '[', and its bracket is '[' iff A is a left breakend. Consumers that pair
+// two records only when the coordinates are exactly reciprocal fall back to
+// reading each record as an event of its own otherwise, so a junction written
+// with a 1 bp disagreement is counted twice.
 namespace {
 struct Breakend {
   bool left;     // ALT opens with the bracket: the joined piece precedes REF
@@ -1348,10 +1235,8 @@ char mate_br(const Breakend &b) { return b.left ? '[' : ']'; }
 } // namespace
 
 // Two breakends are the two sides of one junction when each names the other's
-// locus within `tol` AND their orientations are the complementary pair. The
-// orientation test is not a nicety: the two junctions of a balanced
-// rearrangement can be a few bp apart on both sides, within any positional
-// tolerance of each other, and pairing on position alone crossed them.
+// locus within `tol` AND their orientations are the complementary pair (the
+// two junctions of a balanced rearrangement can be a few bp apart).
 static bool bnd_mates(const SV &a, const Breakend &ba, const SV &b,
                       const Breakend &bb, long tol, long &dist) {
   if (ba.mchrom != b.chrom || bb.mchrom != a.chrom)
@@ -1365,15 +1250,12 @@ static bool bnd_mates(const SV &a, const Breakend &ba, const SV &b,
   return true;
 }
 
-// Reciprocal breakends are two independent estimates of the same junction (two
-// clip clusters, two SA votes), so they are matched with a tolerance; once
-// matched they are rewritten to agree exactly.
+// Reciprocal breakends are independent estimates of one junction: matched with
+// a tolerance, then rewritten to agree exactly.
 static const long BND_MATE_TOL = 100;
 
-// Drop every BND of `records` whose mate is in `vetoed`. A filter that removes
-// one side of a junction removes the other: the germline check is made per
-// record, and the side that was not caught would otherwise survive (and, being
-// alone, get its mate rebuilt by pair_bnd_mates).
+// Drop every BND of `records` whose mate is in `vetoed`: the germline check is
+// per record, so the uncaught side would survive and get its mate rebuilt.
 static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed) {
   vector<Breakend> vb(vetoed.size());
   vector<bool> vok(vetoed.size(), false);
@@ -1407,15 +1289,15 @@ static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed) {
 //     Each side keeps its own POS: it is read off that side's primary
 //     alignments, which the other side only estimates through an SA tag. The
 //     pair gets one FILTER, PASS only if both sides passed, so a PASS-only
-//     benchmark cannot keep half a junction.
+//     benchmark cannot keep half a junction. A gate verdict beats LOWVAF,
+//     which only means "would otherwise pass".
 //   - A junction seen from one side only gets its other record BUILT from the
 //     same ALT: the locus it names, the complementary orientation, and an ALT
 //     pointing back at the observed record. It carries the observed record's
 //     evidence (WEIGHT, reads, stats, FILTER) and MATEINFERRED. Leaving it as a
 //     single record is not neutral: a consumer that pairs by MATEID or by
-//     reciprocal ALT, as Minda does once any pair in the file is reciprocal,
-//     reads a lone BND with SVLEN=0 as a zero-length event on its own
-//     chromosome and loses the translocation.
+//     reciprocal ALT reads a lone BND with SVLEN=0 as a zero-length event on
+//     its own chromosome and loses the translocation.
 //   - A breakend whose partner locus is not in the reference cannot be built and
 //     stays single, without MATEID.
 void Caller::pair_bnd_mates(vector<SV> &records) {
@@ -1465,7 +1347,10 @@ void Caller::pair_bnd_mates(vector<SV> &records) {
     y.mate_id = x.idx;
     if (x.filter != y.filter) {
       ++split_filter;
-      const string f = x.filter != "PASS" ? x.filter : y.filter;
+      auto rank = [](const string &f) {
+        return f == "PASS" ? 0 : f == "LOWVAF" ? 1 : 2;
+      };
+      const string f = rank(x.filter) >= rank(y.filter) ? x.filter : y.filter;
       x.filter = f;
       y.filter = f;
     }
@@ -1543,10 +1428,8 @@ void Caller::prov_calls(const vector<SV> &recs) {
                     "\t" + to_string(sv.l) + "\t" + sv.filter + "\t" + sv.prov);
 }
 
-// --call-provenance: EVAL rows (every object compared with
-// --min-cluster-weight, sorted, as threads fill them in any order), DISCARD
-// rows (candidates dropped as germline during calling) and CALL rows (every
-// written record, in output order). Leaves the calls untouched.
+// --call-provenance: EVAL and DISCARD rows sorted (threads fill them in any
+// order), then CALL rows in output order.
 void Caller::write_provenance() {
   if (config->call_provenance.empty())
     return;
@@ -1614,33 +1497,17 @@ vector<Cluster> Caller::split_cluster_by_len(const Cluster &cluster) {
   return subclusters;
 }
 
-// Split of a cluster with reads on BOTH haplotypes.
-//
-// The default branch of split_cluster() keeps the largest length subcluster of
-// each haplotype and DROPS every untagged read that does not land in one of
-// them: a read whose length matches both haplotypes equally (the rule when the
-// two carry the same allele) or neither. A somatic event seen on both
-// haplotypes -- homozygous in a LOH region, or reads mis-phased -- is one
-// allele, so it was called from one haplotype's reads only, and not at all when
-// each haplotype alone is below min_cluster_weight (e.g. 3 HP1, 2 HP2 and 18
-// untagged reads gave WEIGHT 3).
-//
-// Here:
-// 1. length subclusters of HP1 and HP2 whose mean lengths are within min_ratio
-//    are the same allele and are merged (greedy on decreasing ratio, ties by
-//    index: a function of the cluster only, so independent of --threads);
+// Split of a cluster with reads on BOTH haplotypes. A somatic event on both
+// haplotypes (LOH, mis-phasing) is one allele, so per-haplotype splitting
+// would call it from one haplotype's reads only, or not at all.
+// 1. HP1/HP2 length subclusters with mean lengths within min_ratio are merged
+//    (greedy on decreasing ratio, ties by index);
 // 2. each untagged read joins the candidate with the best ratio >= min_ratio,
 //    ties to the lowest index (merged candidates come first);
-// 3. untagged reads matching nothing are split by length as in the one-
-//    haplotype fallback;
-// 4. of {largest merged, largest HP1-only, largest HP2-only, largest
-//    fallback}, the two largest are kept (ties in that order), so at most two
-//    subclusters leave, as split_cluster() guarantees. HP1-only (HP2-only)
-//    subclusters are not eligible when HP1 (HP2) has a merged subcluster.
-// With no merge and no unmatched untagged read this returns what the default
-// branch returns, except that an untagged read tied between HP1 and HP2 is
-// now kept (it can only tie if the two have the same mean length, i.e. if they
-// were merged in step 1).
+// 3. untagged reads matching nothing are split by length;
+// 4. of {largest merged, HP1-only, HP2-only, fallback} the two largest are
+//    kept (ties in that order). HP1-only (HP2-only) is not eligible when HP1
+//    (HP2) has a merged subcluster.
 vector<Cluster> Caller::split_cluster_both_hp(const Cluster &cluster,
                                               const Cluster &cluster_0,
                                               const Cluster &cluster_1,
@@ -1705,13 +1572,9 @@ vector<Cluster> Caller::split_cluster_both_hp(const Cluster &cluster,
       cands.push_back(sub2[j]);
       kinds.push_back(HP2);
     }
-  // A haplotype one of whose subclusters was merged is represented by the
-  // merged candidate: its other length subclusters still take the untagged
-  // reads of their length (so that those reads do not build a fallback copy of
-  // the same minor allele) but are never kept. Otherwise a minor subcluster of
-  // a merged haplotype could take the second slot and emit a second record of
-  // nearly the same allele, a few percent longer or shorter. The default
-  // branch keeps one subcluster per haplotype; so does this.
+  // A merged haplotype is represented by the merged candidate: its other
+  // subclusters still absorb untagged reads of their length but are never
+  // kept, so they cannot emit a near-duplicate second record.
   const bool merged1 = find(used1.begin(), used1.end(), true) != used1.end();
   const bool merged2 = find(used2.begin(), used2.end(), true) != used2.end();
   vector<bool> eligible(cands.size());
@@ -2066,9 +1929,8 @@ vector<PoaCons> Caller::run_poa(const vector<string> &seqs) {
   abpt->out_msa = 0;
   abpt->out_cons = 1;
   abpt->out_gfa = 0;
-  // Diploid mode: let abPOA emit up to two consensus sequences (one per allele)
-  // when a heterozygous variant exceeds poa_min_freq. Splits blended VNTR/multi-
-  // allele clusters that a single consensus averages into a phantom size.
+  // Diploid mode: up to two consensuses when a het variant exceeds
+  // poa_min_freq, so two alleles are not averaged into a phantom size.
   if (config->diploid_poa) {
     abpt->max_n_cons = 2;
     abpt->min_freq = config->poa_min_freq;
@@ -2120,11 +1982,9 @@ vector<PoaCons> Caller::run_poa(const vector<string> &seqs) {
   abpoa_free(ab);
   abpoa_free_para(abpt);
 
-  // Safeguard: two consensuses that differ in length by less than min_sv_length
-  // cannot yield distinct SVs (the size difference is below what we'd call). We
-  // have no evidence to separate them, so merge into the higher-support one and
-  // pool the reads (full weight). Prevents phantom pairs from spurious 1-2 bp
-  // abPOA splits of unimodal clusters (e.g. the 120-vs-121 bp case).
+  // Two consensuses differing in length by less than min_sv_length cannot be
+  // distinct SVs (spurious 1-2 bp splits): merge into the better-supported one
+  // and pool the reads.
   if (out.size() == 2 &&
       abs((int)out[0].seq.size() - (int)out[1].seq.size()) <
           (int)config->min_sv_length) {
@@ -2139,10 +1999,9 @@ vector<PoaCons> Caller::run_poa(const vector<string> &seqs) {
   return out;
 }
 
-// Align query to ref with the SAME ksw2 scoring/mode as the tumor consensus
+// Align query to ref with the same ksw2 scoring/mode as the tumor consensus
 // (global, asm20-like: match 1, mis -4, gap 6/26, ext 2/1). Returns the CIGAR as
-// (length, op) pairs with op 0=M, 1=I, 2=D. Re-aligning normal reads through this
-// makes their repeat gap-fragmentation match the tumor side.
+// (length, op) pairs with op 0=M, 1=I, 2=D.
 vector<pair<int, int>> Caller::ksw_align(const string &ref, const string &query) {
   vector<pair<int, int>> ops;
   uint tl = ref.size(), ql = query.size();
@@ -2206,32 +2065,16 @@ static int ksw_ext_len(const string &target, const string &query, int *t_len) {
   return q_len;
 }
 
-// A tandem duplication found by the POA path as an insertion.
-//
-// When the tumour carries two copies of a segment [a, b] that the reference
-// has once, the consensus aligns to the reference with the extra copy as an
-// insertion, and the aligner places it anywhere inside [a, b]: the inserted
-// sequence S, at a point x, is then ref[x+1, b] followed by ref[a, x], a
-// rotation of the copy. The same allele written at x is a different interval
-// for every benchmark (an INS is read as [POS, POS+SVLEN]) and a second record
-// when the clipped path also calls the duplication.
-//
-// The test is by alignment, because the consensus carries small indels that
-// stop any exact comparison: S's prefix is extended along the reference right
-// of x, S's suffix (reversed) along the reference left of x. S is a copy of
-// the segment around x when the two extensions cover it, up to min_ratio (the
-// fraction that already makes two lengths the same allele). Then:
-//   - the record moves to the left end of the copy, S rotated accordingly (its
-//     bases are kept). The move is at most |S|, by construction: full
-//     left-alignment could run through a whole tandem array;
-//   - if the segment is a single copy in the reference, the record is written
-//     as the DUP it is (POS before the segment, END its last base), and keeps
-//     being measured as the insertion it was called as (measured_as_ins); if
-//     the segment is one unit of a longer tandem array (the unit next to it
-//     aligns to it, same criterion), this is a repeat expansion and stays INS.
-// Runs on the POA records after the germline and SFS-overlap checks, before
-// the clipped path, so that the clip exclusion around the record covers both
-// breakpoints of the duplication.
+// A tandem duplication found by the POA path as an insertion. The extra copy
+// of [a, b] can be placed anywhere inside it: the inserted S at x is then a
+// rotation of the copy. S's prefix is extended (ksw2, tolerating consensus
+// indels) along the reference right of x and its reversed suffix left of x;
+// if together they cover S up to min_ratio:
+//   - the record moves to the left end of the copy (at most |S|), S rotated;
+//   - a single-copy segment is written as DUP (still measured as the INS it
+//     was called as, measured_as_ins); one unit of a longer tandem array (the
+//     next unit aligns to it) is a repeat expansion and stays INS.
+// Runs before the clipped path, so the clip exclusion covers both breakpoints.
 void Caller::normalize_tandem_ins(SV &sv) {
   if (sv.type != "INS" || sv.altall.size() < 2 || sv.refall.size() != 1)
     return;
@@ -2300,10 +2143,9 @@ void Caller::normalize_tandem_ins(SV &sv) {
   }
 }
 
-// Re-align a single normal read's window around sv with ksw_align and report
-// whether it carries an indel of sv's type with concordant size. This defeats the
-// minimap2-vs-ksw2 gap-placement mismatch that lets fragmented repeat calls evade
-// the germline filter.
+// Re-align a normal read's window around sv with ksw_align and report whether
+// it carries an indel of sv's type with concordant size, so repeat gaps are
+// fragmented as on the tumour side.
 bool Caller::normal_read_concordant(bam1_t *aln, const string &chrom,
                                     const SV &sv, int cl_s, int cl_e, int want,
                                     float min_ratio_len, int diff_max,
@@ -2314,10 +2156,8 @@ bool Caller::normal_read_concordant(bam1_t *aln, const string &chrom,
   const char *cseq = it->second;
   long clen = (long)strlen(cseq);
   int sv_len = abs(sv.l);
-  // Align over the SAME window the tumor consensus used ([cl_s, cl_e]) so the
-  // gap fragmentation in repeats is reproduced identically. Sizing the window to
-  // the cluster (not a fixed margin) keeps it tight where clusters are small (so
-  // most reads still span it) and wide only in the long repeats that fragment.
+  // Same window as the tumor consensus ([cl_s, cl_e]): tight for small
+  // clusters, so most reads span it, and wide only in long repeats.
   long win_s = (long)cl_s;
   if (win_s < 0)
     win_s = 0;
@@ -2383,15 +2223,10 @@ bool Caller::normal_read_concordant(bam1_t *aln, const string &chrom,
   return false;
 }
 
-// Read-based germline filter. An SV (INS/DEL) is called germline when at least
-// config.germline_min_reads normal reads carry a concordant indel near the
-// breakpoint: same type and length ratio >= config.germline_min_ro. Only reads
-// with MAPQ >= config.min_mapq (the call threshold) are considered, and at
-// most config.germline_max_reads reads are examined per SV to bound cost in
-// high-depth/repeat loci (early-exit once enough support is found). The normal
-// BAM (config.normal_contigs_bam) may be a normal *reads* BAM; unlike the old
-// contig-CIGAR check this sees per-haplotype/per-allele read evidence that the
-// assembled contigs miss (e.g. VNTR alleles absent from the unitig set).
+// Read-based germline filter: an INS/DEL is germline when at least
+// germline_min_reads normal reads (MAPQ >= min_mapq, at most germline_max_reads
+// examined) carry a concordant indel near the breakpoint (ratio or difference
+// test, see config.hpp).
 bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
                          int t) {
   const int want = (sv.type == "INS") ? BAM_CINS
@@ -2411,8 +2246,7 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
     return false;
 
   const float min_ratio_len = config->germline_min_ro;
-  // Difference-based germline test (union with the ratio test). diff_max of 0
-  // means "use min_sv_length" (so it scales with the calling threshold).
+  // Difference-based test; diff_max 0 means min_sv_length.
   const int diff_max = config->germline_diff
                            ? (config->germline_diff_max > 0
                                   ? config->germline_diff_max
@@ -2435,11 +2269,8 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
     if (aln->core.pos > sv.s || (int)(bam_endpos(aln) - 1) < sv.s)
       continue;
 
-    // A read is concordant if its BAM (minimap2) CIGAR carries the indel OR, with
-    // --germline-realign, re-aligning its window with the tumor's ksw2 does. The
-    // realign is ADDITIVE (only a fallback when the BAM scan fails), so it can only
-    // ADD detections (repeat calls the tumor fragments and the map-hifi CIGAR
-    // misses) and never filters fewer reads than the baseline.
+    // Concordant if the BAM CIGAR carries the indel or, with
+    // --germline-realign, the ksw2 re-alignment does (fallback only: additive).
     bool read_concordant = false;
     auto cigar_ops = decode_cigar(aln);
     uint rpos = aln->core.pos;
@@ -2456,8 +2287,7 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
         const bool ratio_ok =
             nl >= (int)config->min_sv_length &&
             (float)min(nl, sv_len) / (float)max(nl, sv_len) >= min_ratio_len;
-        // Difference test: normal indel present but a different number of repeat
-        // units; catches VNTR/low-complexity jitter the ratio test misses.
+        // Difference test: same repeat, different number of units.
         const bool diff_ok = diff_max > 0 && nl >= diff_min_len &&
                              abs(sv_len - nl) < diff_max;
         if (ratio_ok || diff_ok) {
@@ -2491,15 +2321,7 @@ bool Caller::is_germline(const SV &sv, const string &chrom, int cl_s, int cl_e,
   return germline;
 }
 
-// Descriptive evidence for the records that will actually be written (see
-// CallStats in sv.hpp). Nothing here decides anything.
-//
-// Why a separate pass instead of collecting inside is_germline(): that function
-// is a decision, and it is cheap because it stops at the first concordant
-// normal read. Gathering full counts there meant scanning the whole locus for
-// every candidate cluster and cost 2.1x runtime. Here the scan runs once and
-// reaches the clipped path, which never goes through is_germline() at all and
-// accounts for every BND/DUP/INV plus the Mode-B deletions.
+// Supporting read names of sv (READS and SA_READS).
 static void _read_set(const SV &sv, unordered_set<string> &out) {
   out.clear();
   for (const string *src : {&sv.reads, &sv.sa_reads}) {
@@ -2515,23 +2337,9 @@ static void _read_set(const SV &sv, unordered_set<string> &out) {
   }
 }
 
-// Deletions that two DIFFERENT consensus alignments split apart.
-//
-// merge_del (see the POA walk) rejoins D ops inside ONE consensus and stops
-// there on purpose: "two nearby calls backed by different reads are two events,
-// not one". This is the converse case -- two calls backed by the SAME reads are
-// one event that the clustering happened to cut in two, because each SFS anchor
-// grew its own tiny cluster with its own tiny consensus.
-//
-// The configuration this addresses is a low-VAF deletion that the alignment
-// fragments into pieces: the caller emits two short records whose supporting
-// read sets are identical, and neither reproduces the event while their union
-// does.
-//
-// Read-set identity is the entire safety argument, and it is a strict one:
-// distinct events are not normally carried by exactly the same molecules. A gap
-// cap is still applied, so that two genuinely separate deletions that happen to
-// sit on the same molecules do not collapse into one.
+// Rejoin consecutive DELs from DIFFERENT consensus alignments whose supporting
+// read sets are identical: one event the clustering cut in two. Read-set
+// identity is the safety argument; the gap cap is a backstop.
 void Caller::merge_fragmented_dels(vector<SV> &recs) {
   if (!config->merge_del_xc || recs.size() < 2)
     return;
@@ -2568,8 +2376,7 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
     }
     const uint start = recs[i].s;
     const uint span = recs[last].e - start;
-    // REF = padding base at POS + the span deleted bases (span + 1), as in
-    // upstream eb4dcb1; END = POS + span follows from it (SV::SV).
+    // REF = padding base + span deleted bases; END = POS + span (SV::SV).
     SV sv = SV("DEL", recs[i].chrom, start,
                string(chromosome_seqs[recs[i].chrom] + start - 1, span + 1),
                string(chromosome_seqs[recs[i].chrom] + start - 1, 1), recs[i].w,
@@ -2581,8 +2388,7 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
     sv.rvec = recs[i].rvec;
     sv.reads = recs[i].reads;
     sv.sa_reads = recs[i].sa_reads;
-    // Additive, like the in-consensus merge: SVLEN stays the full POS..END span
-    // and del_kept says how many of those bases the alignments did NOT delete.
+    // SVLEN is the full span; del_kept = bases in it not deleted.
     sv.del_parts = (int)(last - i + 1);
     sv.del_kept = (int)span - deleted;
     sv.prov = "merge_del";
@@ -2619,11 +2425,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     spdlog::warn("[CALL_STATS] tumour BAM unavailable; HP*/ALEN* left at 0");
 
   bam1_t *aln = bam_init1();
-  // Two independent half-windows, both documented in config.hpp: `win` is gate
-  // A's (length-matched germline evidence, plus the alen_med search), `pwin` is
-  // gate C's (any same-type indel, centred on the breakpoint). Both were a
-  // single hardcoded 150 before. The fetch region must cover the wider of the
-  // two or gate C loses reads.
+  // Gate A's and gate C's half-windows (config.hpp); fetch covers the wider.
   const int win = config->gate_win;
   const int pwin = config->gate_poly_win;
   const int fwin = max(win, pwin);
@@ -2649,8 +2451,10 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     // matters for split-read calls: a clipped supporting read usually does not
     // span the breakpoint in its primary alignment, so NSUP/spanning would
     // undercount, or exceed 1. Events with two breakpoints on this record
-    // (DEL/DUP/INV) average the two counts, as Severus does; INS and BND have
-    // one. The criteria are those of n_exam on the normal side.
+    // (DEL/DUP/INV) average the two counts; INS and BND have one. This is the
+    // usual NSUP/(NSUP+DR) definition of somatic SV callers, so the VAF is
+    // comparable across tools. The criteria are those of n_exam on the normal
+    // side.
     const bool two_bp = sv_len > 0 && (mtype == "DEL" || mtype == "DUP" ||
                                        mtype == "INV");
     const int bp2 = sv.s + sv_len;
@@ -2720,7 +2524,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             ++(hp == 1 ? sv.stats.hp1 : hp == 2 ? sv.stats.hp2 : sv.stats.hp0);
           }
           sv.stats.n_sup = (int)seen.size();
-          // Integer mean, as Severus' DR. Left unset (and VAF absent) when no
+          // Integer mean. Left unset (and VAF absent) when no
           // supporting read was found here: that is a failure to measure, and
           // --min-vaf must not read it as a VAF of 0.
           if (sv.stats.n_sup > 0) {
@@ -2728,11 +2532,13 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             // A tandem duplication keeps both reference junctions (A|s and
             // e|B) on the ALT allele too: only e|s is new. So t_ref counts the
             // ALT molecules as well, R + V instead of R, and NSUP/(NSUP+t_ref)
-            // reads V/(2V+R). Take V back out: against svviz2's VAF this moves
-            // the median difference of DUPs from about -0.20 to -0.12, closer
-            // to DEL and BND, which have no such ambiguity (about 0). INV does
-            // not need it: an ALT read crossing s is
-            // clipped there, so it is a supporting read, not a spanning one.
+            // reads V/(2V+R). Take V back out: against an independent VAF from
+            // realignment to the REF and ALT haplotypes this about halves the
+            // negative bias of DUPs, but leaves about -0.1, while DEL and BND,
+            // which have no such ambiguity, sit at about 0. INV does not need
+            // it: an ALT
+            // read crossing s is clipped there, so it is a supporting read, not
+            // a spanning one.
             const int ref = mtype == "DUP"
                                 ? max(0, sv.stats.t_ref - sv.stats.n_sup)
                                 : sv.stats.t_ref;
@@ -2768,12 +2574,9 @@ void Caller::collect_call_stats(vector<SV> &recs) {
                 // in repeats it can hide the germline evidence itself
         continue;
       }
-      // Gate C, clipped evidence: a soft clip of at least min_sv_length whose
-      // clipped end lies within pwin of the breakpoint. Gate C asks whether the
-      // locus is polymorphic in the normal, and a read carrying another allele
-      // of it is often clipped there rather than aligned through it (a long
-      // insertion, or one whose sequence maps elsewhere): counting CIGAR ops of
-      // spanning reads alone misses it. Types gate C covers only (want != -1).
+      // Gate C, clipped evidence: a soft clip >= min_sv_length ending within
+      // pwin of the breakpoint. A read with another allele of the locus is
+      // often clipped there rather than aligned through it.
       bool clip_poly = false;
       if (want != -1 && aln->core.n_cigar > 0) {
         const uint32_t *cg = bam_get_cigar(aln);
@@ -2794,9 +2597,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
         continue; // must span the breakpoint to carry the event
       }
       ++spanning;
-      // Counted for every spanning read, not just the concordant ones: what
-      // this answers is how much of each haplotype we sampled, which is what
-      // decides whether "absent from the normal" means anything.
+      // Every spanning read: how much of each haplotype was sampled (gate B).
       uint8_t *hp_aux = bam_aux_get(aln, "HP");
       int hp = hp_aux ? bam_aux2i(hp_aux) : 0;
       ++nhp[(hp == 1 || hp == 2) ? hp : 0];
@@ -2808,25 +2609,15 @@ void Caller::collect_call_stats(vector<SV> &recs) {
       for (const auto &op : decode_cigar(aln)) {
         const int bam_op = op.second;
         const int l = (int)op.first;
-        // Gate C numerator. Same op and same size floor as the length-matched
-        // test above, but the window is centred on the BREAKPOINT and does NOT
-        // span the event: `hit` above may legitimately look across sv_len,
-        // because a germline deletion of the same length has its op anywhere in
-        // that range, while gate C asks whether THIS LOCUS is polymorphic. With
-        // the spanning window a large (tens of kb) deletion is flagged because
-        // somewhere inside it the normal carries unrelated germline indels,
-        // which says nothing about its breakpoints.
+        // Gate C numerator: window centred on the breakpoint, not spanning the
+        // event, so indels inside a large deletion do not count.
         if (bam_op == want && l >= (int)config->min_sv_length &&
             abs((int)rpos - sv.s) <= pwin)
           poly_hit = true;
         if (bam_op == want && (int)rpos >= sv.s - win &&
             (int)rpos <= sv.s + sv_len + win &&
             l >= (int)config->min_sv_length) {
-          // The length is kept whatever it is. is_germline() only reports
-          // whether SOME normal indel matched sv.l, so a locus where the normal
-          // plainly carries the event at a different length is indistinguishable
-          // from an empty one. These lengths make that case visible and let the
-          // test be re-run against ALEN instead of SVLEN.
+          // Keep every length, so gate A can test against ALEN, not SVLEN.
           if (seen_lens.size() < 32)
             seen_lens.push_back(l);
           hit = true;
@@ -2862,38 +2653,19 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     hts_close(tbam);
 }
 
-// The two post-call gates. Kept apart from collect_call_stats() on purpose:
-// that one only describes, this one only decides, so the INFO fields stay
-// meaningful even with --no-gates and the thresholds can be re-tuned on the VCF
-// without rebuilding.
-//
-// GATE A -- GERMLINE. The normal carries the same allele, so the call is not
-// somatic. Tested against ALEN (what the supporting reads carry) and only
-// against SVLEN when no ALEN exists, because the two disagree exactly where the
-// in-call germline filter fails: at a VNTR the reported length can differ from
-// the length the reads carry, and the normal is then compared against a length
-// no read holds. Records that fail the gate are FLAGGED, not dropped -- the
-// threshold is empirical -- so the call stays in the file where it can be
-// audited, and `bcftools view -f PASS` gives the same set a hard drop would.
-//
-// GATE B -- LOWPOWER. A germline het sits on ONE haplotype, so the power to
-// exclude it is set by the normal depth on THAT haplotype. Zero reads from the
-// event's haplotype means "absent from the normal" carries no information, no
-// matter how deep the locus looks in total: a locus with several spanning normal
-// reads, all of them from the other haplotype, tests nothing. These records are
-// NOT dropped -- the
-// evidence is missing, not contrary -- they are flagged so that PASS keeps its
-// meaning and the record survives in the full callset.
-//
-// B is evaluated only where A found nothing: power qualifies silence, and there
-// is no silence to qualify once the normal has spoken.
+// Post-call gates. They only decide; collect_call_stats() only describes, so
+// thresholds can be re-tuned on the VCF. Records are flagged, not dropped.
+// GATE A -- GERMLINE: the normal carries the same allele. Tested against ALEN
+// (what the supporting reads carry), SVLEN only when no ALEN exists: at a VNTR
+// the reported length can differ from any length the reads hold.
+// GATE B -- LOWPOWER: a germline het sits on one haplotype, so the power to
+// exclude it is the normal depth on that haplotype. Evaluated only where the
+// other gates found nothing: power qualifies silence.
 void Caller::apply_gates(vector<SV> &recs) {
   if (!config->gates)
     return;
   size_t n_germ = 0, n_low = 0, n_poly_g = 0, n_depth = 0;
-  // Gate D needs a reference depth for THIS sample. The median of n_exam over
-  // the records of the run gives it without a second pass over the BAM and
-  // without any external annotation, and it follows the coverage on its own.
+  // Gate D reference depth: median n_exam over the run's records.
   int depth_ref = 0;
   {
     vector<int> ex;
@@ -2925,14 +2697,9 @@ void Caller::apply_gates(vector<SV> &recs) {
       continue; // the normal has spoken; gate B only qualifies silence
     }
     // ---- gate C: the locus is length-polymorphic in the normal --------------
-    // Gate A above compares LENGTHS, so it cannot fire where the normal carries
-    // the locus at a different length -- which at a length-polymorphic locus is
-    // the rule, not the exception. Ask a different question: what fraction of
-    // spanning normal reads carries a same-type indel AT ALL. Somatic events sit
-    // at or near 0; see gate_poly_frac in config.hpp for the threshold and what
-    // it deliberately gives up.
-    // Normal reads clipped at the breakpoint (n_pclip) are examined and
-    // polymorphic: see CallStats::n_pclip.
+    // Fraction of normal reads carrying any same-type indel (gate_poly_frac
+    // in config.hpp). Reads clipped at the breakpoint (n_pclip) count as
+    // examined and polymorphic.
     const int c_exam = sv.stats.n_exam + max(0, sv.stats.n_pclip);
     const int c_poly = sv.stats.n_poly + max(0, sv.stats.n_pclip);
     if (c_exam > 0 && c_poly >= config->gate_poly_min_reads &&
@@ -2946,11 +2713,8 @@ void Caller::apply_gates(vector<SV> &recs) {
       continue;
     }
     // ---- gate D: mismapping sink -------------------------------------------
-    // Where the normal piles up hundreds of times its usual depth, gate C is
-    // diluted into silence (hundreds of germline reads out of tens of thousands
-    // of spanning reads read as 0.01) and no call at that locus is trustworthy anyway. Distinct FILTER
-    // from GERMLINE on purpose: this says the locus is not callable, not that
-    // the normal carries the allele.
+    // Extreme normal depth dilutes gate C and makes the locus uncallable. Own
+    // FILTER: not callable, rather than germline.
     if (depth_ref > 0 && sv.stats.n_exam > depth_ref * config->gate_depth_factor) {
       sv.filter = "REPEATDEPTH";
       ++n_depth;
@@ -2960,20 +2724,16 @@ void Caller::apply_gates(vector<SV> &recs) {
       continue;
     }
     // ---- gate B ----
-    // Unphased normal reads do come from one of the two haplotypes: split them
-    // in proportion, but with a Beta(1,1) pseudocount. Raw proportions turn a
-    // 2-vs-0 count into "the other haplotype has zero depth", and 2 vs 0 is
-    // noise, not skew.
+    // Split unphased normal reads between haplotypes in proportion, with a
+    // Beta(1,1) pseudocount (2 vs 0 is noise, not zero depth).
     const int a = max(0, sv.stats.nhp1), b = max(0, sv.stats.nhp2),
               u = max(0, sv.stats.nhp0);
     const double d1 = a + u * (double)(a + 1) / (a + b + 2);
     const double d2 = b + u * (double)(b + 1) / (a + b + 2);
     const double miss1 = pow(1.0 - config->gate_q, d1);
     const double miss2 = pow(1.0 - config->gate_q, d2);
-    // Which haplotype the event sits on, from its own supporting reads. Reads
-    // on both (a homozygous variant, or a repeat where the tagging blends) name
-    // no single haplotype, and neither does an untagged record: in both cases
-    // average the two, which is the conservative reading.
+    // Event haplotype from its supporting reads; untagged or on both
+    // haplotypes -> average the two (conservative).
     const int h1 = sv.stats.hp1, h2 = sv.stats.hp2;
     const int lo = min(h1, h2);
     double p_miss;
@@ -2996,12 +2756,13 @@ void Caller::apply_gates(vector<SV> &recs) {
 }
 
 // --min-vaf: the tumour-side counterpart of --min-cluster-weight, as a fraction
-// of the locus instead of a read count (nanomonsv --min_tumor_VAF, Severus
-// --vaf-thr, both 0.05). Independent of --no-gates: it says nothing about the
-// normal. Flags, does not drop, for the same reason as the gates: with VAF in
-// INFO the threshold can be swept on the VCF without re-running. Only PASS
-// records are touched, so LOWVAF means "would otherwise pass", and a record
-// whose VAF could not be measured is left as it is.
+// of the locus instead of a read count. On by default (0.05, the common
+// default of somatic SV callers, above a floor of 3 reads); see min_vaf in
+// config.hpp. Independent of --no-gates: it says
+// nothing about the normal. Flags, does not drop, for the same reason as the
+// gates: with VAF in INFO the threshold can be swept on the VCF without
+// re-running. Only PASS records are touched, so LOWVAF means "would otherwise
+// pass", and a record whose VAF could not be measured is left as it is.
 void Caller::apply_min_vaf(vector<SV> &recs) {
   if (config->min_vaf <= 0)
     return;
@@ -3065,11 +2826,8 @@ bool Caller::bnd_mate(const SV &sv, string &mate_chrom, long &mate_pos) const {
   return true;
 }
 
-// Central exclusion test for a called SV. Drops it when either breakpoint falls
-// in the exclusion bed OR lies within +-100 bp of a reference N gap. For BND
-// both the primary and the mate breakpoint are tested (the bed check historically
-// looked only at the primary end, letting subtelomeric cross-mapping BNDs whose
-// mate lands in a gap slip through).
+// Exclude an SV when a breakpoint is in the exclusion bed or within +-100 bp
+// of a reference N gap. For BND the mate breakpoint is tested too.
 bool Caller::excluded_by_bed_or_N(const SV &sv) const {
   const int NWIN = 100;
   // primary breakpoint(s): sv.s and sv.e cover both ends of DEL/DUP/INV.
@@ -3091,12 +2849,9 @@ bool Caller::excluded_by_bed_or_N(const SV &sv) const {
   return false;
 }
 
-// Germline check for clipped-SFS calls (any type). SVDSS called these from a
-// read clip whose SA defines the event; the germline equivalent is a normal
-// CONTIG split the same way: clipped near the breakpoint with an SA reaching the
-// same partner. We confirm germline if some normal contig near sv.s has an SA
-// congruent with the SA SVDSS chose. The partner and the required strand
-// relationship are reconstructed from the SV geometry per type:
+// Germline check for clipped calls: germline if a normal contig near sv.s is
+// split the same way, with an SA reaching the same partner. Partner and strand
+// relationship per type:
 //   - BND: mate chrom:pos from the breakend ALT ("N]chr5:1234]"); any strand.
 //   - INV: same chrom, sv.s + |l|; opposite strand (inverted junction).
 //   - DEL/DUP: same chrom, sv.s + |l|; same strand.
@@ -3136,11 +2891,8 @@ bool Caller::is_germline_breakend(const SV &sv, int t) {
     strand_req = 1;
   } else { // INS
     mate_chrom = sv.chrom;
-    // A clipped insertion is a replacement: the SA segment resumes ref_gap bases
-    // downstream, not at POS. Assuming adjacency makes the filter blind to any
-    // germline replacement whose gap exceeds the search window, however many
-    // split reads support it in the normal. ref_gap is 0 for a pure insertion,
-    // so this is inert on the POA path.
+    // A clipped insertion is a replacement: the SA resumes ref_gap bases
+    // downstream (0 for a pure insertion, e.g. on the POA path).
     mate_pos = (long)sv.s + sv.ref_gap;
     strand_req = 1;
   }
@@ -3294,10 +3046,8 @@ void Caller::pcall(const vector<Cluster> &clusters) {
       const vector<string> cl_seqs = cl.get_seqs();
       const vector<string> cl_names = cl.get_names();
 
-      // One iteration per POA consensus. Without diploid_poa this runs once with
-      // all reads (identical to the previous single-consensus behaviour); with
-      // it, a heterozygous cluster yields one iteration per allele, each carrying
-      // only its own reads so weight/germline are computed per allele.
+      // One iteration per POA consensus (per allele with diploid_poa), each
+      // with its own reads, so weight and germline are per allele.
       for (const PoaCons &pc : run_poa(cl_seqs)) {
       const int allele_w = (int)pc.read_ids.size();
       if (allele_w < config->min_cluster_weight) {
@@ -3315,9 +3065,8 @@ void Caller::pcall(const vector<Cluster> &clusters) {
       const string &consensus = pc.seq;
 
       // ksw2 stuff - TODO: move to a separate function
-      // asm20 scoring (minimap2): match=1 mis=-4 gapo=6,26 gape=2,1.
-      // Matches the map-hifi read aligner; avoids asm10's harsh -9 mismatch
-      // that fragments single insertions in tandem repeats into spurious pairs.
+      // asm20-like scoring: match=1 mis=-4 gapo=6,26 gape=2,1. A harsher
+      // mismatch (-9) fragments single insertions in tandem repeats.
       int sc_mch = 1, sc_mis = -4, gapo = 6, gape = 2, gapo2 = 26, gape2 = 1;
       int8_t a = (int8_t)sc_mch,
              b = sc_mis < 0 ? (int8_t)sc_mis : -(int8_t)sc_mis; // a>0 and b<0
@@ -3350,11 +3099,8 @@ void Caller::pcall(const vector<Cluster> &clusters) {
       CIGAR cigar;
       cigar.parse_cigar(cigar_str.c_str());
       int nv = 0;
-      // Deletions are collected first and emitted after the walk, so that D ops
-      // split apart by a short aligned stretch can be joined back into one
-      // event (see config.merge_del). Everything here belongs to one consensus
-      // alignment, which is exactly the scope the merge must not exceed: two
-      // nearby calls backed by different reads are two events, not one.
+      // Deletions are emitted after the walk, so D ops split by a short aligned
+      // stretch can be joined (config.merge_del). Scope: one consensus only.
       struct DelOp {
         uint rpos;
         uint len;
@@ -3387,9 +3133,7 @@ void Caller::pcall(const vector<Cluster> &clusters) {
             del_ops.push_back({rpos, l, kept_run});
             kept_run = 0;
           }
-          // A D op below min_sv_length deletes reference bases just like a big
-          // one: it must not count towards kept_run, or DELKEPT would claim the
-          // alignment kept bases it dropped.
+          // Small D ops delete bases too: not counted in kept_run (DELKEPT).
           rpos += l;
         }
       }
@@ -3409,7 +3153,7 @@ void Caller::pcall(const vector<Cluster> &clusters) {
         }
         const uint start = del_ops[d].rpos;
         const uint span = del_ops[last].rpos + del_ops[last].len - start;
-        // REF = padding base + span deleted bases (upstream eb4dcb1)
+        // REF = padding base + span deleted bases
         SV sv = SV("DEL", cl.chrom, start,
                    string(chromosome_seqs[chrom] + start - 1, span + 1),
                    string(chromosome_seqs[chrom] + start - 1, 1), allele_w,
@@ -3524,14 +3268,9 @@ int Caller::count_overlapping_original_sfs(const Cluster &cluster,
   return count;
 }
 
-// Clean same SV reported twice
-// Two POA records of one event (two haplotype subclusters,
-// or two clusters of the same event) become one record whose supporting reads
-// are the UNION of the two, never the sum, so that a read is counted once.
-// `keep` keeps every other field. WEIGHT, the number of supporting reads on the
-// POA path, becomes the size of the union; it never drops below keep's own
-// weight (a read can contribute two subreads to one cluster, so |reads| may be
-// below allele_w).
+// Two POA records of one event: `keep` takes the union of reads (never the
+// sum) and WEIGHT becomes its size, never below keep's own weight (a read can
+// contribute two subreads to one cluster).
 static void merge_poa_support(SV &keep, const SV &other) {
   union_names(keep.reads, other.reads);
   union_names(keep.sa_reads, other.sa_reads);
@@ -3572,12 +3311,9 @@ void Caller::filter_sv_chains() {
 
   vector<SV> _svs;
   SV prev = svs[0];
-  // prev's OWN weight. Every comparison below uses it, not prev.w: the merged
-  // record's WEIGHT grows to the union of the reads, and comparing a third
-  // duplicate against that would stop chains of 3+ duplicates from merging.
+  // prev's own weight, not the merged prev.w, so chains of 3+ still merge.
   uint prev_w0 = prev.w;
-  // Merge sv into the chain: the winner (larger own weight) carries on as prev
-  // and takes the loser's reads.
+  // The winner (larger own weight) carries on as prev with the loser's reads.
   auto absorb = [&](const SV &sv) {
     if (sv.w > prev_w0) {
       SV np = sv;
@@ -3612,19 +3348,13 @@ void Caller::filter_sv_chains() {
           spdlog::debug("[CALLER_CHAIN][MERGE] chrom={} prev_start={} prev_w={} new_start={} new_w={} type={} sim={:.1f} keep={}",
                         sv.chrom, prev.s, prev_w0, sv.s, sv.w, sv.type, sim,
                         sv.w > prev_w0 ? "new" : "prev");
-          // keep the winner as prev and continue comparing — this correctly
-          // handles chains of 3+ duplicates without the reset-skip bug
           absorb(sv);
           merged = true;
         }
       }
     }
-    // Reciprocal-overlap merge for imprecise (clipped) duplicates of the same
-    // event. The length-ratio gate above is too strict for clipped calls, whose
-    // breakpoints/lengths are approximate: a real DEL detected from both clip
-    // sides can land at slightly different coordinates (length ratio just below
-    // min_ratio) and survive as a redundant call. Here we merge same-type
-    // imprecise SVs whose reference intervals reciprocally overlap (>= 0.7).
+    // Imprecise (clipped) duplicates have approximate lengths, too loose for
+    // the ratio gate above: merge same-type ones with reciprocal overlap >= 0.7.
     if (!merged && sv.imprecise && prev.imprecise && sv.type == prev.type &&
         sv.chrom == prev.chrom) {
       long long ov = (long long)min(sv.e, prev.e) - (long long)max(sv.s, prev.s);
@@ -3745,8 +3475,7 @@ void Caller::print_vcf_header() {
           "number of "
           "alignments covering this locus (HP=2)\">"
        << endl;
-  // Germline/somatic evidence (see CallStats in sv.hpp). Descriptive only: no
-  // record is filtered on any of these.
+  // Germline/somatic evidence (CallStats in sv.hpp); descriptive only.
   cout << "##INFO=<ID=HP1,Number=1,Type=Integer,Description=\"Supporting "
           "reads of this record with HP=1\">"
        << endl;

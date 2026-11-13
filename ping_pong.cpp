@@ -2,10 +2,8 @@
 
 #include "chromosomes.hpp"
 
-// Compute SFS strings from P and store them into solutions. When
-// `hpc_to_orig` is non-null, P is the HPC-compressed read and l its HPC
-// length; the SFS produced is translated back to original read coordinates
-// so the rest of the pipeline sees positions in the uncompressed read.
+// Compute SFS strings from P and store them into solutions. With `hpc_to_orig`,
+// P is the HPC-compressed read and SFSs are mapped back to original coordinates.
 void PingPong::ping_pong_search(const rb3_fmi_t *index, const string &qname,
                                 uint8_t *P, int l, vector<SFS> &solutions,
                                 int hp_tag,
@@ -138,9 +136,8 @@ bool PingPong::load_batch_bam(int p) {
   }
   assert(o == -1);
 
-  // last batch is incomplete since we reached the end of .bam file
-  // we need to fill with nullptr in order to stop processing (we have
-  // alignments from previous batches still loaded)
+  // Last batch is incomplete: pad with nullptr, since stale alignments from
+  // previous batches are still loaded.
 
   if (nseqs % config->threads == 0) {
     // we do not have to increment i in this case
@@ -301,10 +298,7 @@ int PingPong::search() {
   rb3_fmi_t index;
   rb3_fmi_restore(&index, config->index.c_str(), 0);
 
-  // HPC mode is driven solely by the explicit --hpc flag: if the caller asks
-  // for HPC, reads are homopolymer-compressed before search. It is the
-  // caller's responsibility to point --hpc search at an HPC-built index (and
-  // vice versa); we do not infer the index nature from files on disk.
+  // HPC mode follows --hpc only; the index must have been built to match.
   hpc_mode = config->hpc;
   if (hpc_mode)
     spdlog::info("HPC mode (cap={}): reads will be homopolymer-compressed "
@@ -375,10 +369,7 @@ int PingPong::search() {
   }
 
   obatches.push_back(vector<batch_type_t>(
-      config->threads)); // each loaded entry will produce a batch. An output
-                         // batch is a vector of config->threads batches. We
-                         // keep all output batches in memory (empty if already
-                         // output) but only two input entries
+      config->threads)); // one output batch (per thread) per loaded entry
 
   // main loop
   time_t start_time;
@@ -454,9 +445,6 @@ int PingPong::search() {
       ++curr_time;
     time(&curr_time);
 
-    // cerr << "Reads loaded so far: " << reads_processed
-    //      << ". Reads processed per second: "
-    //      << reads_processed / (curr_time - start_time)
     cerr << "Time: " << curr_time - start_time << "\r";
   }
   cerr << endl;

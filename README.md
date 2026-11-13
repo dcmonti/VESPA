@@ -142,18 +142,20 @@ The `index` subcommand is a wrapper around `ropebwt3 build` (it exposes the same
 ```bash
 vespa call --reference ref.fa --bam tumor.ec.hp.bam --sfs tumor.dedup.sfs --normal-contigs-bam normal.ec.hp.bam \
   --bed-exclusion excluded.bed --clipped --no-clipped-fallback \
-  --min-cluster-weight 5 --min-sv-length 50 --min-mapq 60 --threads 16 > calls.unsorted.vcf
+  --min-sv-length 50 --min-mapq 60 --threads 16 > calls.unsorted.vcf
 bcftools sort calls.unsorted.vcf -o calls.vcf
 ```
 `--normal-contigs-bam` is the alignment of the corrected normal reads.
 `--bed-exclusion` drops calls in the given regions (e.g., centromeres and telomeres).
-`--min-cluster-weight` is the minimum number of tumor reads supporting a call: higher values increase precision at the cost of recall; we use 5 by default.
-`--min-vaf` flags as `LOWVAF` the calls whose tumor variant allele fraction is below the given value (default: 0, disabled).
+By default a call needs at least 3 supporting tumor reads (`--min-cluster-weight`) and a tumor variant allele fraction of at least 0.05 (`--min-vaf`): calls below the VAF threshold are flagged `LOWVAF`.
+The VAF threshold follows the tumor depth, so it does not need to be tuned per sample like a read count.
+Giving `--min-cluster-weight` without `--min-vaf` switches the VAF threshold off, and the read count alone decides: higher values increase precision at the cost of recall.
+Giving both applies both.
 The VAF is written in `INFO/VAF` in any case, from the supporting reads (`NSUP`) and the tumor reads that span the breakpoint without supporting the call (`TDR`), so the threshold can also be applied afterwards, e.g. `bcftools filter -m+ -s LOWVAF -e 'FILTER="PASS" && INFO/VAF<0.05'`.
 
 Calls that the normal reads show as germline are removed.
 The other germline filters flag a call in the `FILTER` field instead of removing it: `GERMLINE`, `LOWPOWER` (too few normal reads to rule out a germline event), `POLYNORMAL` (the locus is length-polymorphic in the normal sample) and `REPEATDEPTH` (the normal depth is far above the median: a mismapping sink).
-With `--min-vaf`, calls below the threshold are flagged `LOWVAF`.
+Calls below the VAF threshold are flagged `LOWVAF`.
 Somatic calls are those with `FILTER=PASS`.
 
 ## Reproducing the paper

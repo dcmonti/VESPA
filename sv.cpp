@@ -33,7 +33,7 @@ SV::SV(const string type_, const string &chrom_, uint s_, const string &refall_,
   cigar = cigar_;
   idx = type + "_" + chrom + ":" + to_string(s) + "-" + to_string(e);
   idx += "_" + to_string(abs(l));
-  gt = "0/1"; // somatic calls: heterozygous by default (as upstream 40181be)
+  gt = "0/1"; // somatic calls: heterozygous by default
   rvec = "";
 }
 
@@ -95,22 +95,18 @@ ostream &operator<<(ostream &os, const SV &sv) {
      << "AS=" << sv.score << ";"
      << "NV=" << sv.ngaps << ";"
      << "CIGAR=" << sv.cigar << ";";
-  // BND breakends come in pairs; MATEID names the record holding the other end
-  // so a consumer can collapse the two into one event without re-deriving the
-  // junction from the ALT string. Always names a record that is written.
+  // MATEID names the written record holding the other breakend.
   if (!sv.mate_id.empty())
     os << "MATEID=" << sv.mate_id << ";";
   if (sv.mate_inferred)
     os << "MATEINFERRED;";
-  // Junction detail, Manta/DRAGEN style. Emitted only when present, so a flush
-  // junction produces exactly the record it did before these fields existed.
+  // Junction detail, emitted only when present (not for a flush junction).
   if (sv.ins_len > 0) {
     os << "SVINSLEN=" << sv.ins_len << ";";
     if (!sv.ins_seq.empty())
       os << "SVINSSEQ=" << sv.ins_seq << ";";
   }
-  // Reference bases replaced by a clipped insertion. Additive: SVLEN and END
-  // keep the meaning they have always had, so no downstream comparison shifts.
+  // Reference bases replaced by a clipped insertion (SVLEN/END unchanged).
   if (sv.ref_gap > 0)
     os << "REFGAP=" << sv.ref_gap << ";";
   if (sv.hom_len > 0) {
@@ -118,8 +114,7 @@ ostream &operator<<(ostream &os, const SV &sv) {
     if (!sv.hom_seq.empty())
       os << "HOMSEQ=" << sv.hom_seq << ";";
   }
-  // Emitted only for records the D-op merge actually joined, so a deletion that
-  // came out of a single D operation prints exactly what it printed before.
+  // Only for deletions rejoined from several D operations.
   if (sv.del_parts > 1)
     os << "DELPARTS=" << sv.del_parts << ";DELKEPT=" << sv.del_kept << ";";
   // Germline/somatic evidence, filled by Caller::collect_call_stats() for every
@@ -144,8 +139,7 @@ ostream &operator<<(ostream &os, const SV &sv) {
        << ";NPCLIP=" << sv.stats.n_pclip << ";"
        << "NHP1=" << sv.stats.nhp1 << ";NHP2=" << sv.stats.nhp2 << ";NHP0="
        << sv.stats.nhp0 << ";";
-    // Raw lengths, not a summary: the whole point is to be able to re-test
-    // concordance against a length other than SVLEN.
+    // Raw lengths, to re-test concordance against a length other than SVLEN.
     os << "NLENS=";
     if (sv.stats.n_lens.empty())
       os << ".";

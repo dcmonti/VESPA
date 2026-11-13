@@ -1,28 +1,7 @@
 #include "smoother.hpp"
 
-// typedef struct bam1_t {
-//     bam1_core_t core; // won't change
-//     uint64_t id;      // won't change
-//     uint8_t *data;    // has to reallocate
-//     int l_data;       // will change
-//     uint32_t m_data;  // won't change
-//     uint32_t mempolicy:2, :30 /* Reserved */;
-// } bam1_t;
-
-// typedef struct bam1_core_t {
-//     hts_pos_t pos;      // won't change
-//     int32_t tid;        // won't change
-//     uint16_t bin;       // just copy
-//     uint8_t qual;       // won't change
-//     uint8_t l_extranul; // won't change
-//     uint16_t flag;      // won't change
-//     uint16_t l_qname;   // won't change
-//     uint32_t n_cigar;   // will change
-//     int32_t l_qseq;     // will change
-//     int32_t mtid;       // just copy
-//     hts_pos_t mpos;     // just copy
-//     hts_pos_t isize;    // may or may ont change?
-// } bam1_core_t;
+// Smoothing a bam1_t changes only data (reallocated), l_data, core.n_cigar and
+// core.l_qseq; every other field is kept.
 
 int do_realloc_bam_data(bam1_t *b, size_t desired) {
   uint32_t new_m_data;
@@ -193,23 +172,6 @@ void Smoother::smooth_read(bam1_t *alignment, char *read_seq, int _i, int _j,
   new_seq[n] = '\0';
   new_qual[n] = '\0';
 
-  // char *qname = bam_get_qname(alignment);
-  // char op = 'M';
-  // cerr << qname << " " << strlen(new_seq) << " " << n << endl;
-  // for (const auto p : new_cigar) {
-  //   if (p.second == BAM_CMATCH || p.second == BAM_CEQUAL ||
-  //       p.second == BAM_CDIFF)
-  //     op = 'M';
-  //   else if (p.second == BAM_CINS)
-  //     op = 'I';
-  //   else if (p.second == BAM_CDEL)
-  //     op = 'D';
-  //   else if (p.second == BAM_CSOFT_CLIP)
-  //     op = 'S';
-  //   cerr << p.first << op;
-  // }
-  // cerr << endl;
-
   if (num_mismatch / num_match > al_accuracy) {
     // read is too dirty or is not interesting, just skip it
     bam_aux_update_int(alignment, "XF", 1);
@@ -217,9 +179,7 @@ void Smoother::smooth_read(bam1_t *alignment, char *read_seq, int _i, int _j,
     bam_aux_update_int(alignment, "XF", 2);
   } else {
     if ((int)strlen(new_seq) != n) {
-      // CHECKME: this now should be fixed (read_seqs must not be freed above -
-      // only the new ones) cerr << "[W] " << qname << " " << strlen(new_seq) <<
-      // "/" << strlen((char*)new_qual) << " " << n << endl;
+      // CHECKME: should be fixed (only the new buffers are freed above)
       spdlog::warn(
           "This shouldn't happen anymore. If you see this warning, please "
           "open an issue at https://github.com/dcmonti/VESPA/issues");
