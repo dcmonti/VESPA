@@ -486,6 +486,9 @@ void Caller::run() {
   // run the deletion is out and cannot be recalled. Order of the output is
   // unchanged: POA records still precede the clipped ones.
   if (!config->clipped) {
+    // No donor step without --clipped: copies keep their own cluster reads,
+    // so this merges only what already shares reads.
+    merge_shared_read_calls(svs);
     spdlog::info("Writing {} SVs.", svs.size());
     collect_call_stats(svs);
     apply_gates(svs);
@@ -583,6 +586,8 @@ void Caller::run() {
                    "from donors of the same event",
                    donors.size(), n_calls, n_reads);
     }
+    // After the donors: copies of one event now carry the same split reads.
+    merge_shared_read_calls(svs);
     int s = 0;
     for (int i = 0; i < config->threads; i++) {
       s += clipper._p_svs[i].size();
@@ -2457,6 +2462,119 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
     spdlog::info("[MERGE_DEL_XC] {} fragmented deletion(s) absorbed, {} -> {} "
                  "records",
                  n_merged, recs.size(), out.size());
+    recs.swap(out);
+  }
+}
+
+// POA records of ONE event written more than once.
+//
+// The case that motivated it is a somatic tandem duplication of a few kb: the
+// reads carrying the extra copy place it at different homopolymers of the
+// duplicated segment, so their SFS form two or three small clusters inside it.
+// Each cluster gives an insertion, and normalize_tandem_ins moves all of them
+// onto the junction, a few bp apart. filter_sv_chains keeps them apart (POS
+// differs and the own weights of small clusters, e.g. 4/5 = 0.8, fail its 0.9
+// ratio), and the donor step then gives every copy the same split reads. The
+// result was two or three DUP records of one event, carried by the same reads.
+//
+// Two records are one event when they are of the same type (or an INS and a
+// DUP measured as an INS), start within SHARED_TOL, end within SHARED_TOL (not
+// compared between an INS and a DUP), have lengths within min_length_ratio, and
+// share at least SHARED_FRAC of the smaller read set. The read condition is the
+// safety argument, as in merge_fragmented_dels: distinct events are not carried
+// by the same molecules. Pairs are linked transitively; in each group the
+// record with the largest WEIGHT survives (ties: the first in sv_total_order)
+// and takes the reads of the others, WEIGHT growing by the reads new to it.
+//
+// Runs after the donor step: before it, each copy holds only the reads of its
+// own cluster and the read sets barely overlap.
+void Caller::merge_shared_read_calls(vector<SV> &recs) {
+  if (!config->merge_shared_reads || recs.size() < 2)
+    return;
+  const long SHARED_TOL = 200;    // DUP_TOL of the donor step
+  const double SHARED_FRAC = 0.5; // of the smaller read set
+  sort(recs.begin(), recs.end(), sv_total_order);
+  const size_t n = recs.size();
+  vector<unordered_set<string>> rs(n);
+  for (size_t i = 0; i < n; ++i)
+    _read_set(recs[i], rs[i]);
+  auto compatible = [](const SV &a, const SV &b) {
+    if (a.type == "BND" || b.type == "BND")
+      return false;
+    if (a.type == b.type)
+      return true;
+    return (a.type == "INS" && b.type == "DUP" && b.measured_as_ins) ||
+           (b.type == "INS" && a.type == "DUP" && a.measured_as_ins);
+  };
+  vector<size_t> parent(n);
+  for (size_t i = 0; i < n; ++i)
+    parent[i] = i;
+  auto root = [&](size_t x) {
+    while (parent[x] != x)
+      x = parent[x] = parent[parent[x]];
+    return x;
+  };
+  for (size_t i = 0; i < n; ++i) {
+    if (rs[i].empty())
+      continue;
+    for (size_t j = i + 1; j < n; ++j) {
+      const SV &a = recs[i], &b = recs[j];
+      if (b.chrom != a.chrom || (long)b.s - (long)a.s > SHARED_TOL)
+        break;
+      if (rs[j].empty() || !compatible(a, b))
+        continue;
+      if (a.type == b.type && labs((long)a.e - (long)b.e) > SHARED_TOL)
+        continue;
+      const double la = abs(a.l), lb = abs(b.l);
+      if (la <= 0 || lb <= 0 || min(la, lb) / max(la, lb) < config->min_length_ratio)
+        continue;
+      const unordered_set<string> &small = rs[i].size() <= rs[j].size() ? rs[i] : rs[j];
+      const unordered_set<string> &large = rs[i].size() <= rs[j].size() ? rs[j] : rs[i];
+      size_t shared = 0;
+      for (const string &r : small)
+        shared += large.count(r);
+      if ((double)shared < SHARED_FRAC * (double)small.size())
+        continue;
+      spdlog::debug("[MERGE_SHARED] {} ~ {}: {} of {} reads shared", a.idx,
+                    b.idx, shared, small.size());
+      parent[root(j)] = root(i);
+    }
+  }
+  // the survivor of each group: largest WEIGHT, then the first index
+  vector<size_t> best(n);
+  for (size_t i = 0; i < n; ++i)
+    best[i] = i;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t r = root(i);
+    if (recs[i].w > recs[best[r]].w || (recs[i].w == recs[best[r]].w && i < best[r]))
+      best[r] = i;
+  }
+  vector<SV> out;
+  out.reserve(n);
+  size_t n_merged = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const size_t r = root(i);
+    if (best[r] != i)
+      continue; // absorbed below, by the survivor of its group
+    SV keep = recs[i];
+    for (size_t j = 0; j < n; ++j) {
+      if (j == i || root(j) != r)
+        continue;
+      const uint added = add_record_support(keep, recs[j]);
+      keep.prov += "+shared:" + recs[j].idx;
+      if (!config->call_provenance.empty())
+        _prov.push_back("DISCARD\tshared_reads\t" + recs[j].idx + "\t" +
+                        recs[j].prov + "|into=" + keep.idx);
+      spdlog::info("[MERGE_SHARED] {} absorbed into {} (+{} reads -> w={})",
+                   recs[j].idx, keep.idx, added, keep.w);
+      ++n_merged;
+    }
+    out.push_back(keep);
+  }
+  if (n_merged) {
+    spdlog::info("[MERGE_SHARED] {} record(s) of an event written more than "
+                 "once absorbed, {} -> {} records",
+                 n_merged, n, out.size());
     recs.swap(out);
   }
 }

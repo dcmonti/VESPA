@@ -176,6 +176,7 @@ private:
   // Rejoins deletions that two DIFFERENT consensus alignments split apart,
   // keyed on the supporting reads being the same set. See caller.cpp.
   void merge_fragmented_dels(vector<SV> &recs);
+  void merge_shared_read_calls(vector<SV> &recs);
 
   void collect_call_stats(vector<SV> &recs);
   // Post-call gates: drop germline (gate A), flag LOWPOWER (gate B). Separate
