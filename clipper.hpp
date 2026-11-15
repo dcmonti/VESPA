@@ -19,6 +19,30 @@
 using namespace std;
 using namespace lib_interval_tree;
 
+// SA vote group: split reads of one breakend whose supplementary alignments
+// point at the same partner junction.
+struct SAGroup {
+  string sa_chrom;
+  uint sa_pos;
+  uint sa_ref_len;
+  uint sa_query_start;
+  uint sa_query_len;
+  bool primary_reverse;
+  bool sa_reverse;
+  uint count;
+  uint junction; // SA coordinate adjacent to the clip junction (vote key)
+  // Per-read dq of every voter; the group reports their median.
+  vector<int> dqs;
+  // Inserted sequences of voters with dq > 0; the one matching the median dq
+  // is emitted, so SVINSSEQ and SVINSLEN come from the same read.
+  vector<string> ins_seqs;
+  // Clip position of every voter, once per SA read. The group's breakend is
+  // their median, not the cluster key (the seed clip may have lost the vote).
+  vector<int> ps;
+  // SA-carrying voters, the read support if this group is emitted on its own.
+  vector<string> names;
+};
+
 struct Clip {
   // Dropped by filter_tooclose_clips: may lend its reads to a pooling partner,
   // but never seeds a call.
@@ -54,6 +78,9 @@ struct Clip {
   vector<int> dqs;
   // Novel junction bases, only when dq > 0; HOMSEQ is read off the reference.
   string ins_seq;
+  // SA vote groups of the reads merged into this clip (combine): a later vote
+  // over clips counts each read for its own partner, not for the winner.
+  vector<SAGroup> sa_groups;
 
   Clip() { w = 0; sa_has_info = false;}
 

@@ -2394,8 +2394,12 @@ static void _read_set(const SV &sv, unordered_set<string> &out) {
 }
 
 // Rejoin consecutive DELs from DIFFERENT consensus alignments whose supporting
-// read sets are identical: one event the clustering cut in two. Read-set
-// identity is the safety argument; the gap cap is a backstop.
+// read sets are identical: one event the clustering cut in two. Identical read
+// sets do not tell one event from two nearby events in cis: long reads that
+// span one usually span both. A fragmented event leaves little aligned
+// sequence between its pieces, two distinct events need not, so the reference
+// bases kept between the pieces are capped at a fraction of the deleted ones
+// (cumulative, checked at every step), besides the absolute gap cap.
 void Caller::merge_fragmented_dels(vector<SV> &recs) {
   if (!config->merge_del_xc || recs.size() < 2)
     return;
@@ -2411,6 +2415,7 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
     }
     size_t last = i;
     int deleted = abs(recs[i].l);
+    long long kept = 0;
     _read_set(recs[i], ra);
     while (!ra.empty() && last + 1 < recs.size()) {
       const SV &nxt = recs[last + 1];
@@ -2419,10 +2424,14 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
       const int gap = nxt.s - recs[last].e;
       if (gap < 0 || gap > config->merge_del_xc_max_gap)
         break;
+      if ((double)(kept + gap) >
+          config->merge_del_xc_max_kept_frac * (double)(deleted + abs(nxt.l)))
+        break;
       _read_set(nxt, rb);
       if (rb != ra)
         break;
       deleted += abs(nxt.l);
+      kept += gap;
       ++last;
     }
     if (last == i) {

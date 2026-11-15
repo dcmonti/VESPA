@@ -81,6 +81,8 @@ static const char CALL_USAGE_MESSAGE[] =
   "      --merge-del-gap-frac <FLOAT>     maximum gap as a fraction of the deleted bases so far (default: 0.20)\n"
   "      --no-merge-del-xc                do not rejoin deletions split across consensus alignments\n"
   "      --merge-del-xc-gap <INT>         maximum gap for that rejoin, in bp (default: 5000)\n"
+  "      --merge-del-xc-kept-frac <FLOAT> maximum reference bases kept between the rejoined deletions,\n"
+  "                                       as a fraction of the deleted bases (default: 1.0)\n"
   "      --no-merge-shared-reads          do not merge records of one event written twice (same reads, same breakpoints)\n"
   "      --threads <INT>                  number of threads to use (default: 4)\n"
   "      --verbose                        print debug messages\n"
@@ -218,9 +220,12 @@ public:
   int merge_del_max_gap = 100;
   float merge_del_max_gap_frac = 0.2;
   // Cross-consensus rejoin, keyed on the supporting reads being the SAME set.
-  // The gap cap is a backstop only: read-set identity is what makes it safe.
+  // Identical read sets do not separate two nearby events in cis, so the
+  // reference bases kept between the pieces must also stay within
+  // merge_del_xc_max_kept_frac of the deleted ones (cumulative).
   bool merge_del_xc = true;
   int merge_del_xc_max_gap = 5000;
+  float merge_del_xc_max_kept_frac = 1.0;
   // Merge POA records of ONE event written more than once: same type (or an
   // INS and a DUP measured as an INS), breakpoints within 200 bp, lengths
   // within min_length_ratio, at least half of the smaller read set shared.

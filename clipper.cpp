@@ -25,28 +25,9 @@ constexpr uint MULTI_GROUP_MIN_PCT = 30;
 // this far apart (bp) are emitted as a BND instead of one INV spanning the
 // whole gap. Same-strand events are unaffected.
 constexpr uint MIN_BND_DIST = 5000000;
-
-struct SAGroup {
-  string sa_chrom;
-  uint sa_pos;
-  uint sa_ref_len;
-  uint sa_query_start;
-  uint sa_query_len;
-  bool primary_reverse;
-  bool sa_reverse;
-  uint count;
-  uint junction; // SA coordinate adjacent to the clip junction (vote key)
-  // Per-read dq of every voter; the group reports their median.
-  vector<int> dqs;
-  // Inserted sequences of voters with dq > 0; the one matching the median dq
-  // is emitted, so SVINSSEQ and SVINSLEN come from the same read.
-  vector<string> ins_seqs;
-  // Clip position of every voter, once per SA read. The group's breakend is
-  // their median, not the cluster key (the seed clip may have lost the vote).
-  vector<int> ps;
-  // SA-carrying voters, the read support if this group is emitted on its own.
-  vector<string> names;
-};
+// Radius of the clip clusters (bp); also how far apart two SA groups of one
+// breakend may put their junctions and still count as the same breakend.
+constexpr uint CLIP_CLUSTER_R = 1000;
 
 // Median of a per-read statistic: robust to the occasional mismapped outlier.
 static int median_int(vector<int> v) {
@@ -82,12 +63,6 @@ static void annotate_junction(SV &sv, int dq, const string &ins_seq,
   }
 }
 
-// Coordinate on the SA segment at the clip junction, stable across reads of
-// one event (the far end scatters with each read's clip length and would split
-// the votes). Same strand: left clip -> SA end, right clip -> SA start.
-// Opposite strand (inversion) mirrors it, matching the INV emission so the
-// degeneracy test measures the point that will be emitted. Cross-chromosome
-// and BND-distance pairs keep the SA start, which is the emitted mate anchor.
 // True for an opposite-strand split alignment whose ends are at least
 // MIN_BND_DIST apart: emitted as a BND, not as an INV. The chromosome test is
 // left to the caller.
@@ -100,13 +75,14 @@ static bool far_opposite_strand(const Clip &c) {
   return dist >= MIN_BND_DIST;
 }
 
+// Coordinate on the SA segment at the clip junction, stable across reads of
+// one event (the far end scatters with each read's SA length and would split
+// the votes). Same strand: left clip -> SA end, right clip -> SA start.
+// Opposite strand (inversion) mirrors it. The same rule holds for every
+// partner, same chromosome or not, and matches the mate base of bnd_alt.
 static uint sa_junction(const Clip &c) {
-  if (c.sa_chrom != c.chrom)
-    return c.sa_pos;
   if (c.primary_reverse == c.sa_reverse)
     return c.starting ? (c.sa_pos + c.sa_ref_len) : c.sa_pos;
-  if (far_opposite_strand(c))
-    return c.sa_pos;
   return c.starting ? c.sa_pos : (c.sa_pos + c.sa_ref_len);
 }
 
@@ -147,40 +123,65 @@ static uint bnd_pos(const Clip &c, bool is_left) {
   return is_left ? c.p + 1 : c.p;
 }
 
+// One breakend partner seen from either strand of the read: same SA chromosome
+// and RELATIVE orientation (primary_reverse XOR sa_reverse). The junction and
+// the breakend ALT depend only on that (sa_junction, bnd_alt).
+static bool sa_same_orientation(const SAGroup &a, const SAGroup &b) {
+  return a.sa_chrom == b.sa_chrom &&
+         (a.primary_reverse != a.sa_reverse) ==
+             (b.primary_reverse != b.sa_reverse);
+}
+
+// Groups of the same breakend: same partner orientation and junctions within
+// tol. Junctions further apart are different partner loci, even when every
+// group has the same orientation (scattered single votes in a repeat).
+static bool sa_same_breakend(const SAGroup &a, const SAGroup &b, uint tol) {
+  const long long dj = (long long)a.junction - (long long)b.junction;
+  return sa_same_orientation(a, b) && (dj < 0 ? -dj : dj) <= (long long)tol;
+}
+
+// Merge group g into the matching group (same partner orientation, junction
+// within SA_VOTE_POS_TOL), or append it.
+static void sa_group_add(vector<SAGroup> &groups, const SAGroup &g) {
+  for (SAGroup &h : groups) {
+    if (sa_same_orientation(h, g) &&
+        (uint)abs((long long)h.junction - (long long)g.junction) <=
+            SA_VOTE_POS_TOL) {
+      h.count += g.count;
+      h.dqs.insert(h.dqs.end(), g.dqs.begin(), g.dqs.end());
+      h.ins_seqs.insert(h.ins_seqs.end(), g.ins_seqs.begin(), g.ins_seqs.end());
+      h.ps.insert(h.ps.end(), g.ps.begin(), g.ps.end());
+      h.names.insert(h.names.end(), g.names.begin(), g.names.end());
+      return;
+    }
+  }
+  groups.push_back(g);
+}
+
 static void sa_vote_add(vector<SAGroup> &groups, const Clip &c) {
+  // A combined clip votes with the groups of its reads, each read for its own
+  // partner; its own SA fields are only the winner of those groups.
+  if (!c.sa_groups.empty()) {
+    for (const SAGroup &g : c.sa_groups)
+      sa_group_add(groups, g);
+    return;
+  }
   if (!c.sa_has_info)
     return;
   // Weight the vote by the SA-carrying reads, not c.w: in a mappability
   // pile-up one split read would otherwise inherit the whole pile-up's weight.
   uint w = c.sa_names.size() > 0 ? (uint)c.sa_names.size() : 1;
-  uint jc = sa_junction(c);
-  // Pool this clip's per-read dq values into whichever group it votes for.
-  const vector<int> &cdqs = c.dqs;
-  for (SAGroup &g : groups) {
-    if (g.sa_chrom == c.sa_chrom && g.primary_reverse == c.primary_reverse &&
-        g.sa_reverse == c.sa_reverse &&
-        (uint)abs((long long)g.junction - (long long)jc) <= SA_VOTE_POS_TOL) {
-      g.count += w;
-      g.dqs.insert(g.dqs.end(), cdqs.begin(), cdqs.end());
-      if (!c.ins_seq.empty())
-        g.ins_seqs.push_back(c.ins_seq);
-      g.ps.insert(g.ps.end(), w, (int)c.p);
-      if (!c.sa_names.empty())
-        g.names.insert(g.names.end(), c.sa_names.begin(), c.sa_names.end());
-      else if (!c.name.empty())
-        g.names.push_back(c.name);
-      return;
-    }
-  }
   vector<string> iseqs;
   if (!c.ins_seq.empty())
     iseqs.push_back(c.ins_seq);
   vector<string> gnames = c.sa_names;
   if (gnames.empty() && !c.name.empty())
     gnames.push_back(c.name);
-  groups.push_back({c.sa_chrom, c.sa_pos, c.sa_ref_len, c.sa_query_start,
-                    c.sa_query_len, c.primary_reverse, c.sa_reverse, w, jc,
-                    cdqs, iseqs, vector<int>(w, (int)c.p), gnames});
+  sa_group_add(groups,
+               {c.sa_chrom, c.sa_pos, c.sa_ref_len, c.sa_query_start,
+                c.sa_query_len, c.primary_reverse, c.sa_reverse, w,
+                sa_junction(c), c.dqs, iseqs, vector<int>(w, (int)c.p),
+                gnames});
 }
 
 // A group that can yield neither a deletion nor an insertion (reference and
@@ -206,6 +207,19 @@ static bool sa_group_degenerate(const SAGroup &g, const string &clip_chrom,
   return !(viable_del || viable_ins);
 }
 
+// Higher count wins; a tie goes to a key of the group itself (partner
+// chromosome, junction, orientation), never to the order the clips came in.
+static bool sa_group_beats(const SAGroup &a, const SAGroup &b) {
+  if (a.count != b.count)
+    return a.count > b.count;
+  if (a.sa_chrom != b.sa_chrom)
+    return a.sa_chrom < b.sa_chrom;
+  if (a.junction != b.junction)
+    return a.junction < b.junction;
+  return (a.primary_reverse != a.sa_reverse) <
+         (b.primary_reverse != b.sa_reverse);
+}
+
 static bool sa_vote_winner(const vector<SAGroup> &groups,
                            const string &clip_chrom, uint clip_pos,
                            SAGroup &winner, int *winner_idx = nullptr) {
@@ -215,14 +229,14 @@ static bool sa_vote_winner(const vector<SAGroup> &groups,
   for (uint i = 0; i < groups.size(); ++i) {
     if (sa_group_degenerate(groups[i], clip_chrom, clip_pos))
       continue;
-    if (best < 0 || groups[i].count > groups[best].count)
+    if (best < 0 || sa_group_beats(groups[i], groups[best]))
       best = (int)i;
   }
   if (best < 0) {
     // every group is degenerate: keep the prior behaviour (plain max vote)
     best = 0;
     for (uint i = 1; i < groups.size(); ++i)
-      if (groups[i].count > groups[best].count)
+      if (sa_group_beats(groups[i], groups[best]))
         best = (int)i;
   }
   winner = groups[best];
@@ -232,7 +246,7 @@ static bool sa_vote_winner(const vector<SAGroup> &groups,
 }
 
 static void apply_sa_winner(Clip &clip, const SAGroup &w,
-                            const vector<SAGroup> &groups) {
+                            const vector<SAGroup> &groups, uint tol) {
   clip.sa_has_info = true;
   clip.primary_reverse = w.primary_reverse;
   clip.sa_reverse = w.sa_reverse;
@@ -257,13 +271,11 @@ static void apply_sa_winner(Clip &clip, const SAGroup &w,
   clip.sa_w = w.count; // reads supporting the winning event
   // Rival groups of the same breakend count towards the weight gate: same SA
   // chromosome and same RELATIVE orientation (primary_reverse XOR sa_reverse;
-  // (F,T) and (T,F) are one inversion read from the two strands). They differ
-  // only in junction jitter beyond SA_VOTE_POS_TOL.
-  const bool w_opp = (w.primary_reverse != w.sa_reverse);
+  // (F,T) and (T,F) are one inversion read from the two strands), junction
+  // within tol of the winner's (jitter beyond SA_VOTE_POS_TOL).
   uint total = 0;
   for (const SAGroup &g : groups) {
-    if (g.sa_chrom == w.sa_chrom &&
-        (g.primary_reverse != g.sa_reverse) == w_opp)
+    if (sa_same_breakend(g, w, tol))
       total += g.count;
   }
   clip.sa_total = total;
@@ -441,7 +453,8 @@ vector<Clip> Clipper::combine(const vector<Clip> &clips) {
       clip.sa_names = sa_names;
       SAGroup winner;
       if (sa_vote_winner(sa_votes, chrom, it->first, winner))
-        apply_sa_winner(clip, winner, sa_votes);
+        apply_sa_winner(clip, winner, sa_votes, CLIP_CLUSTER_R);
+      clip.sa_groups = sa_votes;
       _p_combined_clips[t].push_back(clip);
     }
   }
@@ -518,34 +531,38 @@ vector<Clip> Clipper::cluster(const vector<Clip> &clips, uint r,
       int widx = -1;
       const vector<SAGroup> &gs = sa_votes_by_pos[it->first];
       if (sa_vote_winner(gs, kv.first, it->first, winner, &widx)) {
-        apply_sa_winner(it->second, winner, gs);
+        apply_sa_winner(it->second, winner, gs, r);
         // Emit at the winning group's clips; the key stays the seed.
         if (!winner.ps.empty())
           it->second.p = (uint)median_int(winner.ps);
+        // SA reads of the groups counted in sa_total only: a read whose SA
+        // points at another partner is not support for this junction.
+        vector<string> sa_names;
+        for (const SAGroup &g : gs)
+          if (sa_same_breakend(g, winner, r))
+            append_names(sa_names, g.names);
+        it->second.sa_names = sa_names;
       }
+      it->second.sa_groups.clear();
       // Losing groups strong enough to be a junction of their own, except
       // degenerate ones and those of the winner's own breakend (same SA chrom
       // and relative orientation, within r: already counted in sa_total).
       vector<int> extra_idx;
       if (widx >= 0) {
         const uint min_cw = Configuration::getInstance()->min_cluster_weight;
-        const bool w_opp = (winner.primary_reverse != winner.sa_reverse);
         for (uint gi = 0; gi < gs.size(); ++gi) {
           const SAGroup &g = gs[gi];
           if ((int)gi == widx || g.count < min_cw ||
               g.count * 100 < winner.count * MULTI_GROUP_MIN_PCT ||
               g.ps.empty() || sa_group_degenerate(g, kv.first, it->first))
             continue;
-          const long long dj = (long long)g.junction - (long long)winner.junction;
-          if (g.sa_chrom == winner.sa_chrom &&
-              (g.primary_reverse != g.sa_reverse) == w_opp &&
-              (dj < 0 ? -dj : dj) <= (long long)r)
+          if (sa_same_breakend(g, winner, r))
             continue;
           Clip extra = it->second;
           extra.names = g.names;
           extra.sa_names = g.names;
           extra.w = g.count;
-          apply_sa_winner(extra, g, vector<SAGroup>{g});
+          apply_sa_winner(extra, g, vector<SAGroup>{g}, r);
           extra.p = (uint)median_int(g.ps);
           extras.push_back(extra);
           extra_idx.push_back((int)gi);
@@ -814,9 +831,9 @@ void Clipper::call(int threads,
       spdlog::info("[CLIP_FILTER][RIGHT] after filter_lowcovered(1): {}", rclips.size());
       rclips = filter_tooclose_clips(rclips, vartrees, calltrees, &rdropped);
       spdlog::info("[CLIP_FILTER][RIGHT] after filter_tooclose_clips: {}", rclips.size());
-      rclips = cluster(rclips, 1000, "R");
+      rclips = cluster(rclips, CLIP_CLUSTER_R, "R");
       // Dropped clips are clustered apart so they do not alter kept clusters.
-      rdonors = cluster(rdropped, 1000, "RD");
+      rdonors = cluster(rdropped, CLIP_CLUSTER_R, "RD");
       sort(rdonors.begin(), rdonors.end());
       for (Clip &c : rdonors)
         c.donor = true;
@@ -831,8 +848,8 @@ void Clipper::call(int threads,
       spdlog::info("[CLIP_FILTER][LEFT] after filter_lowcovered(1): {}", lclips.size());
       lclips = filter_tooclose_clips(lclips, vartrees, calltrees, &ldropped);
       spdlog::info("[CLIP_FILTER][LEFT] after filter_tooclose_clips: {}", lclips.size());
-      lclips = cluster(lclips, 1000, "L");
-      ldonors = cluster(ldropped, 1000, "LD");
+      lclips = cluster(lclips, CLIP_CLUSTER_R, "L");
+      ldonors = cluster(ldropped, CLIP_CLUSTER_R, "LD");
       sort(ldonors.begin(), ldonors.end());
       for (Clip &c : ldonors)
         c.donor = true;
