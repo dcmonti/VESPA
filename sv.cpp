@@ -139,6 +139,9 @@ ostream &operator<<(ostream &os, const SV &sv) {
        << ";NPCLIP=" << sv.stats.n_pclip << ";"
        << "NHP1=" << sv.stats.nhp1 << ";NHP2=" << sv.stats.nhp2 << ";NHP0="
        << sv.stats.nhp0 << ";";
+    if (sv.stats.nhp_ev >= 0)
+      os << "NHPEV=" << sv.stats.nhp_ev << ";NHPOTH=" << sv.stats.nhp_oth
+         << ";NHPUNK=" << sv.stats.nhp_unk << ";";
     // Raw lengths, to re-test concordance against a length other than SVLEN.
     os << "NLENS=";
     if (sv.stats.n_lens.empty())

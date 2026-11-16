@@ -13,8 +13,9 @@ using namespace std;
 //   1. Does the normal carry the event? n_conc/n_lens (raw lengths, so the test
 //      can be re-run against any length downstream).
 //   2. Could we have seen it? A germline het sits on one haplotype, so the power
-//      to exclude it is the normal depth on THAT haplotype (nhp1/nhp2 vs
-//      hp1/hp2), not the total.
+//      to exclude it is the normal depth on THAT haplotype (nhp_ev, placed by
+//      phase set and HP of the supporting reads; nhp1/nhp2 vs hp1/hp2 when no
+//      phase set places it), not the total.
 // -1 means "not evaluated" (no normal BAM), not zero. n_lens/n_conc stay empty
 // for BND/DUP/INV; the haplotype counts are filled for every type.
 struct CallStats {
@@ -36,6 +37,16 @@ struct CallStats {
   int n_lowq = -1;    // reads dropped for MAPQ alone (min_mapq is strict)
   int n_conc = -1;    // reads carrying a concordant indel (germline support)
   int nhp1 = -1, nhp2 = -1, nhp0 = -1; // spanning normal reads per haplotype
+  // HP labels are only comparable inside one phase set (PS). ev_hp holds, for
+  // each phase set of the supporting reads, the HP of the event's homologue
+  // there; phase sets where the reads do not single one out are left out.
+  // The normal reads spanning a breakpoint (either one of DEL/DUP/INV) are
+  // then counted against it: on the event's homologue (nhp_ev), on the other
+  // one (nhp_oth), or not placeable (nhp_unk: no HP, or a phase set absent
+  // from ev_hp). -1 when ev_hp is empty: gate B then falls back to
+  // nhp1/nhp2/nhp0.
+  map<int, int> ev_hp;
+  int nhp_ev = -1, nhp_oth = -1, nhp_unk = -1;
   vector<int> n_lens; // same-type indel lengths seen in the normal window
   // Spanning normal reads with a same-type indel >= min_sv_length anywhere in
   // the (wider) window, no length comparison. Gate C: "is this locus

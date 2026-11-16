@@ -2588,6 +2588,26 @@ void Caller::merge_shared_read_calls(vector<SV> &recs) {
   }
 }
 
+// HP (0 if untagged) and PS (0 if absent) of an alignment. Without PS tags all
+// labels fall in phase set 0, i.e. they are compared as one set.
+static pair<int, int> hp_ps_of(const bam1_t *aln) {
+  uint8_t *hp_aux = bam_aux_get(aln, "HP");
+  if (!hp_aux)
+    return {0, 0};
+  uint8_t *ps_aux = bam_aux_get(aln, "PS");
+  return {(int)bam_aux2i(hp_aux), ps_aux ? (int)bam_aux2i(ps_aux) : 0};
+}
+
+// Haplotype an event sits on, from the HP1/HP2 counts of its supporting reads
+// within ONE set of comparable labels: 1 or 2, or 0 when untagged or on both
+// (the minor label holds at least 2 reads and a quarter of the tagged ones).
+static int event_hp(int h1, int h2) {
+  const int lo = min(h1, h2);
+  if (h1 + h2 == 0 || (lo >= 2 && (double)lo / (h1 + h2) >= 0.25))
+    return 0;
+  return h1 > h2 ? 1 : 2;
+}
+
 void Caller::collect_call_stats(vector<SV> &recs) {
   if (recs.empty())
     return;
@@ -2653,9 +2673,10 @@ void Caller::collect_call_stats(vector<SV> &recs) {
           // side's reads sit here as supplementaries only, and their HP -- for a
           // BND, the phasing of another chromosome -- would mislead gate B's
           // choice of homologue, and can turn a supported call into LOWPOWER.
-          // Such reads count as HP0. DEL, DUP and INV records are unaffected
-          // in practice: their region holds the primaries of both sides.
-          unordered_map<string, int> primary_hp;
+          // Such reads count as HP0. DEL, DUP and INV records hold the
+          // primaries of both sides in their region, but the two sides can sit
+          // in different phase sets: the PS is kept with the HP (see ev_hp).
+          unordered_map<string, pair<int, int>> primary_hp; // HP, PS
           int read_rc = 0;
           while ((read_rc = sam_itr_next(tbam, it, aln)) > 0) {
             if (aln->core.flag & (BAM_FSECONDARY | BAM_FUNMAP))
@@ -2673,10 +2694,8 @@ void Caller::collect_call_stats(vector<SV> &recs) {
               }
               continue;
             }
-            if (!(aln->core.flag & BAM_FSUPPLEMENTARY)) {
-              uint8_t *hp_aux = bam_aux_get(aln, "HP");
-              primary_hp[qn] = hp_aux ? bam_aux2i(hp_aux) : 0;
-            }
+            if (!(aln->core.flag & BAM_FSUPPLEMENTARY))
+              primary_hp[qn] = hp_ps_of(aln);
             if (!seen.insert(qn).second)
               continue;
             if (want == -1)
@@ -2698,10 +2717,22 @@ void Caller::collect_call_stats(vector<SV> &recs) {
               lens.push_back(best);
           }
           check_sam_read(read_rc, tbam);
+          map<int, pair<int, int>> per_ps; // PS -> (HP1, HP2) reads
           for (const string &qn : seen) {
             auto ph = primary_hp.find(qn);
-            const int hp = ph == primary_hp.end() ? 0 : ph->second;
+            const int hp = ph == primary_hp.end() ? 0 : ph->second.first;
             ++(hp == 1 ? sv.stats.hp1 : hp == 2 ? sv.stats.hp2 : sv.stats.hp0);
+            if (hp == 1)
+              ++per_ps[ph->second.second].first;
+            else if (hp == 2)
+              ++per_ps[ph->second.second].second;
+          }
+          // The event's homologue in each phase set, by the rule gate B
+          // applies to a single set of labels.
+          for (const auto &p : per_ps) {
+            const int h = event_hp(p.second.first, p.second.second);
+            if (h)
+              sv.stats.ev_hp[p.first] = h;
           }
           sv.stats.n_sup = (int)seen.size();
           // Integer mean. Left unset (and VAF absent) when no
@@ -2744,7 +2775,7 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     if (!it)
       continue;
     int spanning = 0, lowq = 0, conc = 0, poly = 0, pclip = 0,
-        nhp[3] = {0, 0, 0};
+        nhp[3] = {0, 0, 0}, ev = 0, oth = 0, unk = 0;
     vector<int> seen_lens;
     int read_rc = 0;
     while ((read_rc = sam_itr_next(_p_normal_bam[0], it, aln)) > 0) {
@@ -2772,15 +2803,28 @@ void Caller::collect_call_stats(vector<SV> &recs) {
             abs((int)bam_endpos(aln) - sv.s) <= pwin)
           clip_poly = true;
       }
-      if (aln->core.pos > sv.s || (int)(bam_endpos(aln) - 1) < sv.s) {
+      const int a0 = aln->core.pos, a1 = (int)bam_endpos(aln) - 1;
+      const bool on_s = a0 <= sv.s && a1 >= sv.s;
+      // Gate B power, against the event's homologue in the read's phase set:
+      // a read crossing either breakpoint of a two-breakpoint event would
+      // show it, so both are sampled (each read once: one primary per read).
+      // The tumour side already reads both (VAF, ev_hp).
+      const pair<int, int> hp_ps = hp_ps_of(aln);
+      const int hp = hp_ps.first;
+      if (on_s || (two_bp && a0 <= bp2 && a1 >= bp2)) {
+        const auto evh = sv.stats.ev_hp.find(hp_ps.second);
+        if ((hp != 1 && hp != 2) || evh == sv.stats.ev_hp.end())
+          ++unk;
+        else
+          ++(hp == evh->second ? ev : oth);
+      }
+      if (!on_s) {
         if (clip_poly)
           ++pclip;
         continue; // must span the breakpoint to carry the event
       }
       ++spanning;
-      // Every spanning read: how much of each haplotype was sampled (gate B).
-      uint8_t *hp_aux = bam_aux_get(aln, "HP");
-      int hp = hp_aux ? bam_aux2i(hp_aux) : 0;
+      // Every spanning read: how much of each haplotype was sampled, by label.
       ++nhp[(hp == 1 || hp == 2) ? hp : 0];
       if (want == -1)
         continue;
@@ -2823,6 +2867,11 @@ void Caller::collect_call_stats(vector<SV> &recs) {
     sv.stats.nhp0 = nhp[0];
     sv.stats.nhp1 = nhp[1];
     sv.stats.nhp2 = nhp[2];
+    if (!sv.stats.ev_hp.empty()) {
+      sv.stats.nhp_ev = ev;
+      sv.stats.nhp_oth = oth;
+      sv.stats.nhp_unk = unk;
+    }
     sv.stats.n_lens = seen_lens;
   }
 
@@ -2841,8 +2890,10 @@ void Caller::collect_call_stats(vector<SV> &recs) {
 // (what the supporting reads carry), SVLEN only when no ALEN exists: at a VNTR
 // the reported length can differ from any length the reads hold.
 // GATE B -- LOWPOWER: a germline het sits on one haplotype, so the power to
-// exclude it is the normal depth on that haplotype. Evaluated only where the
-// other gates found nothing: power qualifies silence.
+// exclude it is the normal depth on that haplotype. HP labels name a homologue
+// only within their phase set: across two phase sets H1 can be either one, so
+// the homologue is found per phase set (CallStats::ev_hp). Evaluated only where
+// the other gates found nothing: power qualifies silence.
 void Caller::apply_gates(vector<SV> &recs) {
   if (!config->gates)
     return;
@@ -2906,29 +2957,37 @@ void Caller::apply_gates(vector<SV> &recs) {
       continue;
     }
     // ---- gate B ----
-    // Split unphased normal reads between haplotypes in proportion, with a
-    // Beta(1,1) pseudocount (2 vs 0 is noise, not zero depth).
-    const int a = max(0, sv.stats.nhp1), b = max(0, sv.stats.nhp2),
-              u = max(0, sv.stats.nhp0);
-    const double d1 = a + u * (double)(a + 1) / (a + b + 2);
-    const double d2 = b + u * (double)(b + 1) / (a + b + 2);
-    const double miss1 = pow(1.0 - config->gate_q, d1);
-    const double miss2 = pow(1.0 - config->gate_q, d2);
-    // Event haplotype from its supporting reads; untagged or on both
-    // haplotypes -> average the two (conservative).
+    // Split unplaced normal reads between the two sides in proportion, with
+    // a Beta(1,1) pseudocount (2 vs 0 is noise, not zero depth).
+    auto depth = [](int x, int y, int u) {
+      return x + u * (double)(x + 1) / (x + y + 2);
+    };
     const int h1 = sv.stats.hp1, h2 = sv.stats.hp2;
-    const int lo = min(h1, h2);
     double p_miss;
-    if (h1 + h2 == 0 || (lo >= 2 && (double)lo / (h1 + h2) >= 0.25))
-      p_miss = 0.5 * miss1 + 0.5 * miss2;
-    else
-      p_miss = (h1 > h2) ? miss1 : miss2;
+    int a, b, u;
+    if (sv.stats.nhp_ev >= 0) {
+      // The event's homologue is known in at least one phase set: the power
+      // is the normal depth on it, wherever its label is H1 and wherever H2.
+      a = sv.stats.nhp_ev, b = sv.stats.nhp_oth, u = sv.stats.nhp_unk;
+      p_miss = pow(1.0 - config->gate_q, depth(a, b, u));
+    } else {
+      // No phase set singles out the homologue: event haplotype from the
+      // labels as a whole; untagged or on both -> average the two.
+      a = max(0, sv.stats.nhp1), b = max(0, sv.stats.nhp2),
+      u = max(0, sv.stats.nhp0);
+      const double miss1 = pow(1.0 - config->gate_q, depth(a, b, u));
+      const double miss2 = pow(1.0 - config->gate_q, depth(b, a, u));
+      const int h = event_hp(h1, h2);
+      p_miss = h == 0 ? 0.5 * miss1 + 0.5 * miss2 : h == 1 ? miss1 : miss2;
+    }
     if (1.0 - p_miss < config->gate_conf) {
       sv.filter = "LOWPOWER";
       ++n_low;
-      spdlog::debug("[GATE_B][LOWPOWER] {} hp={}/{} normal_hp={}/{}/{} "
+      spdlog::debug("[GATE_B][LOWPOWER] {} hp={}/{} normal={}/{}/{} ({}) "
                     "conf={:.4f}",
-                    sv.idx, h1, h2, a, b, u, 1.0 - p_miss);
+                    sv.idx, h1, h2, a, b, u,
+                    sv.stats.nhp_ev >= 0 ? "ev/oth/unk" : "hp1/hp2/hp0",
+                    1.0 - p_miss);
     }
   }
   spdlog::info("[GATES] {} GERMLINE (A), {} POLYNORMAL (C), {} REPEATDEPTH (D), "
@@ -3711,6 +3770,20 @@ void Caller::print_vcf_header() {
        << endl;
   cout << "##INFO=<ID=NHP0,Number=1,Type=Integer,Description=\"Spanning normal "
           "reads with no HP tag\">"
+       << endl;
+  cout << "##INFO=<ID=NHPEV,Number=1,Type=Integer,Description=\"Normal reads "
+          "spanning a breakpoint (either one for DEL/DUP/INV, each read "
+          "once) on the event's homologue: same phase set (PS) as "
+          "supporting reads and the HP they carry there. Absent when no phase "
+          "set of the supporting reads singles out one homologue; gate B then "
+          "uses NHP1/NHP2/NHP0\">"
+       << endl;
+  cout << "##INFO=<ID=NHPOTH,Number=1,Type=Integer,Description=\"Same "
+          "reads, on the other homologue of those phase sets\">"
+       << endl;
+  cout << "##INFO=<ID=NHPUNK,Number=1,Type=Integer,Description=\"Same "
+          "reads, not placed on either: no HP, or a phase set without "
+          "supporting reads\">"
        << endl;
   cout << "##INFO=<ID=NPOLY,Number=1,Type=Integer,Description=\"Spanning "
           "normal reads carrying a same-type indel >= min_sv_length anywhere in "
