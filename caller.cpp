@@ -5,6 +5,12 @@
 #include <cstdlib>
 #include <string>
 
+// Breakpoints of two records, or of a record and a junction, closer than this
+// (bp) are taken as the same event: donor clips joining a POA call, chain
+// junctions already represented by a call, and records of one event written
+// twice (merge_shared_read_calls).
+static const long SAME_EVENT_TOL = 200;
+
 // Defined with the BND pairing, below Caller::run().
 static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed);
 
@@ -520,7 +526,7 @@ void Caller::run() {
       calltrees[sv.chrom].insert({sv.s - 1000, sv.e + pad + 1000});
     }
     // Also exclude clips near germline-filtered events: these can produce
-    // imprecise FP calls (e.g. reads soft-clipped at a germline insertion
+    // imprecise false calls (e.g. reads soft-clipped at a germline insertion
     // boundary get paired as a spurious somatic INS or DEL).
     for (int i = 0; i < config->threads; i++)
       for (const auto &r : _p_germline_regions[i])
@@ -532,11 +538,11 @@ void Caller::run() {
     for (const auto &rows : clipper._p_eval)
       _prov.insert(_prov.end(), rows.begin(), rows.end());
     // Clips dropped next to a POA call ("donors") are often the split reads of
-    // that event. A same-type donor whose ends match the call's within DUP_TOL
-    // (and, for INS, length within min_length_ratio) adds its reads to the call. All
-    // matching donors contribute, so the result is order-independent.
+    // that event. A same-type donor whose ends match the call's within
+    // SAME_EVENT_TOL (and, for INS, length within min_length_ratio) adds its
+    // reads to the call. All matching donors contribute, so the result is
+    // order-independent.
     {
-      const long DUP_TOL = 200; // as the chain-junction duplicate check
       vector<SV> donors;
       for (const auto &v : clipper._p_donor)
         donors.insert(donors.end(), v.begin(), v.end());
@@ -559,14 +565,14 @@ void Caller::run() {
                                 const SV &d = donors[i];
                                 return d.chrom != k.chrom
                                            ? d.chrom < k.chrom
-                                           : (long)d.s < (long)k.s - DUP_TOL;
+                                           : (long)d.s < (long)k.s - SAME_EVENT_TOL;
                               });
         uint added = 0;
         for (auto it = lo; it != order.end(); ++it) {
           const SV &d = donors[*it];
-          if (d.chrom != sv.chrom || (long)d.s > (long)sv.s + DUP_TOL)
+          if (d.chrom != sv.chrom || (long)d.s > (long)sv.s + SAME_EVENT_TOL)
             break;
-          if (d.type != sv.type || labs((long)d.e - (long)sv.e) > DUP_TOL)
+          if (d.type != sv.type || labs((long)d.e - (long)sv.e) > SAME_EVENT_TOL)
             continue;
           if (sv.type == "INS") {
             const double a = abs(d.l), b = abs(sv.l);
@@ -718,7 +724,6 @@ void Caller::run() {
     // junction already represented by a call is skipped.
     if (!C.chain_junctions.empty()) {
       const uint TOL = 50;       // breakend aggregation, as the SA vote key
-      const long DUP_TOL = 200;  // same event as an existing call
       struct Agg {
         string ca, cb;
         bool a_left, b_left;
@@ -766,15 +771,15 @@ void Caller::run() {
       auto near = [&](const vector<pair<string, long>> &ends, const string &c,
                       long p) {
         for (const auto &e : ends)
-          if (e.first == c && labs(e.second - p) <= DUP_TOL)
+          if (e.first == c && labs(e.second - p) <= SAME_EVENT_TOL)
             return true;
         return false;
       };
       uint emitted = 0, dup = 0, low = 0;
       vector<SV> chain_svs;
       vector<pair<string, long>> ends;
-      // A chain group whose two ends match (within DUP_TOL) existing records
-      // (POA, clipped, sub-threshold candidates) adds its reads to each of
+      // A chain group whose two ends match (within SAME_EVENT_TOL) existing
+      // records (POA, clipped, sub-threshold candidates) adds its reads to each of
       // them, regardless of its own gate: one event, union of support.
       // Sub-threshold candidates that then clear the gate are promoted.
       vector<SV> sub_svs;
@@ -837,13 +842,13 @@ void Caller::run() {
         // every record with an end near (ca, pa) and one near (cb, pb)
         vector<pair<int, size_t>> hits;
         auto lo = lower_bound(end_index.begin(), end_index.end(),
-                              pair<string, long>(g.ca, (long)pa - DUP_TOL),
+                              pair<string, long>(g.ca, (long)pa - SAME_EVENT_TOL),
                               [](const EndRef &a, const pair<string, long> &k) {
                                 return a.chrom != k.first ? a.chrom < k.first
                                                           : a.pos < k.second;
                               });
         for (auto it = lo; it != end_index.end() && it->chrom == g.ca &&
-                           it->pos <= (long)pa + DUP_TOL;
+                           it->pos <= (long)pa + SAME_EVENT_TOL;
              ++it) {
           ends_of(record(it->set, it->idx), ends);
           if (near(ends, g.ca, pa) && near(ends, g.cb, pb))
@@ -901,14 +906,14 @@ void Caller::run() {
                    aggs.size(), emitted, dup, low);
       // Promote the sub-threshold candidates the chain reads lifted over both
       // clipper gates, unless a same-type record (or an already promoted
-      // candidate) matches both ends one to one within DUP_TOL. One to one:
+      // candidate) matches both ends one to one within SAME_EVENT_TOL. One to one:
       // a short event with both ends near one end of a longer record differs.
       vector<pair<string, long>> sends, pends;
       string sub_type;
       vector<size_t> promoted_idx;
       auto close =[&](const pair<string, long> &a,
                        const pair<string, long> &b) {
-        return a.first == b.first && labs(a.second - b.second) <= DUP_TOL;
+        return a.first == b.first && labs(a.second - b.second) <= SAME_EVENT_TOL;
       };
       auto same_event = [&](const SV &rec, const vector<pair<string, long>> &r) {
         if (rec.type != sub_type || r.size() < 2)
@@ -924,13 +929,13 @@ void Caller::run() {
         const string &c0 = sends[0].first;
         const long p0 = sends[0].second;
         auto lo = lower_bound(end_index.begin(), end_index.end(),
-                              pair<string, long>(c0, p0 - DUP_TOL),
+                              pair<string, long>(c0, p0 - SAME_EVENT_TOL),
                               [](const EndRef &a, const pair<string, long> &k) {
                                 return a.chrom != k.first ? a.chrom < k.first
                                                           : a.pos < k.second;
                               });
         for (auto it = lo; it != end_index.end() && it->chrom == c0 &&
-                           it->pos <= p0 + DUP_TOL;
+                           it->pos <= p0 + SAME_EVENT_TOL;
              ++it) {
           if (it->set == 2)
             continue;
@@ -1342,7 +1347,7 @@ static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed) {
 //     Each side keeps its own POS: it is read off that side's primary
 //     alignments, which the other side only estimates through an SA tag. The
 //     pair gets one FILTER, PASS only if both sides passed, so a PASS-only
-//     benchmark cannot keep half a junction. A gate verdict beats LOWVAF,
+//     filter downstream cannot keep half a junction. A gate verdict beats LOWVAF,
 //     which only means "would otherwise pass".
 //   - A junction seen from one side only gets its other record BUILT from the
 //     same ALT: the locus it names, the complementary orientation, and an ALT
@@ -2393,13 +2398,64 @@ static void _read_set(const SV &sv, unordered_set<string> &out) {
   }
 }
 
+// Reference bases of [beg, end) aligned (match ops) by the primary records of
+// the reads in `names` that span the whole interval: median over those reads,
+// -1 if none spans it.
+static long long median_aligned_bases(samFile *bam, hts_idx_t *idx,
+                                      bam_hdr_t *hdr, const string &chrom,
+                                      long long beg, long long end,
+                                      const unordered_set<string> &names,
+                                      int min_mapq) {
+  const int tid = bam_name2id(hdr, chrom.c_str());
+  if (tid < 0 || end <= beg)
+    return -1;
+  hts_itr_t *it = sam_itr_queryi(idx, tid, (hts_pos_t)beg, (hts_pos_t)end);
+  if (!it)
+    return -1;
+  bam1_t *aln = bam_init1();
+  vector<long long> aligned;
+  int read_rc = 0;
+  while ((read_rc = sam_itr_next(bam, it, aln)) >= 0) {
+    if (aln->core.flag &
+        (BAM_FUNMAP | BAM_FSECONDARY | BAM_FSUPPLEMENTARY | BAM_FDUP))
+      continue;
+    if (aln->core.qual < min_mapq || aln->core.pos > beg ||
+        bam_endpos(aln) < end || !names.count(bam_get_qname(aln)))
+      continue;
+    const uint32_t *cig = bam_get_cigar(aln);
+    long long ref = aln->core.pos, n = 0;
+    for (uint k = 0; k < aln->core.n_cigar && ref < end; k++) {
+      const int op = bam_cigar_op(cig[k]);
+      const long long ol = bam_cigar_oplen(cig[k]);
+      if (op == BAM_CMATCH || op == BAM_CEQUAL || op == BAM_CDIFF)
+        n += max(0LL, min(ref + ol, end) - max(ref, beg));
+      if (bam_cigar_type(op) & 2)
+        ref += ol; // op consumes reference
+    }
+    aligned.push_back(n);
+  }
+  check_sam_read(read_rc, bam);
+  bam_destroy1(aln);
+  hts_itr_destroy(it);
+  if (aligned.empty())
+    return -1;
+  nth_element(aligned.begin(), aligned.begin() + aligned.size() / 2,
+              aligned.end());
+  return aligned[aligned.size() / 2];
+}
+
 // Rejoin consecutive DELs from DIFFERENT consensus alignments whose supporting
 // read sets are identical: one event the clustering cut in two. Identical read
 // sets do not tell one event from two nearby events in cis: long reads that
-// span one usually span both. A fragmented event leaves little aligned
-// sequence between its pieces, two distinct events need not, so the reference
-// bases kept between the pieces are capped at a fraction of the deleted ones
-// (cumulative, checked at every step), besides the absolute gap cap.
+// span one usually span both. The pieces of one event delete more than the
+// reads keep between them; two distinct events need not, so the rejoin stops
+// once the kept bases exceed the deleted ones (cumulative, checked at every
+// step), besides the absolute gap cap. Kept bases are those
+// the supporting reads align in the gap (median over the reads spanning it),
+// not the gap itself: the aligner may delete part of the gap with further
+// short gaps of its own, or spread an inserted fragment over it as scattered
+// short matches, and neither leaves a record of its own here. Without the
+// tumour alignment, or with no read spanning the gap, the whole gap counts.
 void Caller::merge_fragmented_dels(vector<SV> &recs) {
   if (!config->merge_del_xc || recs.size() < 2)
     return;
@@ -2407,6 +2463,26 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
   out.reserve(recs.size());
   unordered_set<string> ra, rb;
   size_t n_merged = 0;
+  samFile *bam = nullptr;
+  hts_idx_t *idx = nullptr;
+  bam_hdr_t *hdr = nullptr;
+  bool bam_tried = false;
+  auto kept_in_gap = [&](const string &chrom, long long beg, long long end,
+                         const unordered_set<string> &names) -> long long {
+    if (!bam_tried) {
+      bam_tried = true;
+      if (!config->bam.empty()) {
+        bam = hts_open(config->bam.c_str(), "r");
+        idx = bam ? sam_index_load(bam, config->bam.c_str()) : nullptr;
+        hdr = bam ? sam_hdr_read(bam) : nullptr;
+      }
+    }
+    long long n = -1;
+    if (bam && idx && hdr)
+      n = median_aligned_bases(bam, idx, hdr, chrom, beg, end, names,
+                               config->min_mapq);
+    return n < 0 ? end - beg : n;
+  };
   for (size_t i = 0; i < recs.size();) {
     if (recs[i].type != "DEL") {
       out.push_back(recs[i]);
@@ -2424,14 +2500,15 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
       const int gap = nxt.s - recs[last].e;
       if (gap < 0 || gap > config->merge_del_xc_max_gap)
         break;
-      if ((double)(kept + gap) >
-          config->merge_del_xc_max_kept_frac * (double)(deleted + abs(nxt.l)))
-        break;
       _read_set(nxt, rb);
       if (rb != ra)
         break;
+      const long long k_gap =
+          kept_in_gap(nxt.chrom, recs[last].e, nxt.s, ra);
+      if (kept + k_gap > (long long)deleted + abs(nxt.l))
+        break;
       deleted += abs(nxt.l);
-      kept += gap;
+      kept += k_gap;
       ++last;
     }
     if (last == i) {
@@ -2460,9 +2537,9 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
     for (size_t k = i; k <= last; ++k)
       sv.prov += "+" + recs[k].prov;
     spdlog::info("[MERGE_DEL_XC] {} + {} more -> {}:{}-{} span={} deleted={} "
-                 "kept={} reads={}",
+                 "kept={} aligned_by_reads={} reads={}",
                  recs[i].idx, last - i, sv.chrom, sv.s, sv.e, span, deleted,
-                 sv.del_kept, ra.size());
+                 sv.del_kept, kept, ra.size());
     out.push_back(sv);
     n_merged += last - i;
     i = last + 1;
@@ -2473,6 +2550,12 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
                  n_merged, recs.size(), out.size());
     recs.swap(out);
   }
+  if (hdr)
+    bam_hdr_destroy(hdr);
+  if (idx)
+    hts_idx_destroy(idx);
+  if (bam)
+    hts_close(bam);
 }
 
 // POA records of ONE event written more than once.
@@ -2487,7 +2570,7 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
 // result was two or three DUP records of one event, carried by the same reads.
 //
 // Two records are one event when they are of the same type (or an INS and a
-// DUP measured as an INS), start within SHARED_TOL, end within SHARED_TOL (not
+// DUP measured as an INS), start and end within SAME_EVENT_TOL (the end not
 // compared between an INS and a DUP), have lengths within min_length_ratio, and
 // share at least SHARED_FRAC of the smaller read set. The read condition is the
 // safety argument, as in merge_fragmented_dels: distinct events are not carried
@@ -2500,7 +2583,6 @@ void Caller::merge_fragmented_dels(vector<SV> &recs) {
 void Caller::merge_shared_read_calls(vector<SV> &recs) {
   if (!config->merge_shared_reads || recs.size() < 2)
     return;
-  const long SHARED_TOL = 200;    // DUP_TOL of the donor step
   const double SHARED_FRAC = 0.5; // of the smaller read set
   sort(recs.begin(), recs.end(), sv_total_order);
   const size_t n = recs.size();
@@ -2528,11 +2610,11 @@ void Caller::merge_shared_read_calls(vector<SV> &recs) {
       continue;
     for (size_t j = i + 1; j < n; ++j) {
       const SV &a = recs[i], &b = recs[j];
-      if (b.chrom != a.chrom || (long)b.s - (long)a.s > SHARED_TOL)
+      if (b.chrom != a.chrom || (long)b.s - (long)a.s > SAME_EVENT_TOL)
         break;
       if (rs[j].empty() || !compatible(a, b))
         continue;
-      if (a.type == b.type && labs((long)a.e - (long)b.e) > SHARED_TOL)
+      if (a.type == b.type && labs((long)a.e - (long)b.e) > SAME_EVENT_TOL)
         continue;
       const double la = abs(a.l), lb = abs(b.l);
       if (la <= 0 || lb <= 0 || min(la, lb) / max(la, lb) < config->min_length_ratio)

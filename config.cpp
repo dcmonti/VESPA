@@ -73,7 +73,6 @@ Configuration::Configuration()
     ("merge-del-gap-frac", "", cxxopts::value<float>()) // max gap as a fraction of the deleted bases so far
     ("no-merge-del-xc", "", cxxopts::value<bool>()->default_value("false")) // keep deletions split across consensus alignments apart
     ("merge-del-xc-gap", "", cxxopts::value<int>()) // max gap for the cross-consensus rejoin, in bp
-    ("merge-del-xc-kept-frac", "", cxxopts::value<float>()) // max kept bases between rejoined DELs, as a fraction of the deleted ones
     ("no-merge-shared-reads", "", cxxopts::value<bool>()->default_value("false")) // keep records of one event written twice apart
     ("no-require-sfs-overlap", "", cxxopts::value<bool>()->default_value("false")) // do not require original SFS to overlap the SV interval
     ("bed-exclusion", "", cxxopts::value<std::string>()) // BED file of regions to exclude from analysis. Any SVs overlapping these regions will be filtered out.
@@ -113,7 +112,7 @@ static const map<string, set<string>> SUBCOMMAND_OPTIONS = {
       "gate-tol-frac", "gate-q", "gate-conf", "no-diploid-poa",
       "poa-min-freq", "germline-realign-max-len", "no-merge-del",
       "merge-del-gap", "merge-del-gap-frac", "no-merge-del-xc",
-      "merge-del-xc-gap", "merge-del-xc-kept-frac", "no-merge-shared-reads", "no-require-sfs-overlap",
+      "merge-del-xc-gap", "no-merge-shared-reads", "no-require-sfs-overlap",
       "clipped", "no-clipped",
       "clipped-fallback", "no-clipped-fallback", "noht"}},
 };
@@ -280,8 +279,6 @@ void Configuration::parse_options(int argc, char **argv) {
     merge_del_xc = false;
   if (results.count("merge-del-xc-gap"))
     merge_del_xc_max_gap = int_opt("merge-del-xc-gap", 0);
-  if (results.count("merge-del-xc-kept-frac"))
-    merge_del_xc_max_kept_frac = nonneg_float_opt("merge-del-xc-kept-frac");
   if (results.count("no-merge-shared-reads") &&
       results["no-merge-shared-reads"].as<bool>())
     merge_shared_reads = false;

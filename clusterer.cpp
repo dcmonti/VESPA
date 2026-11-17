@@ -517,9 +517,11 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     _p_extended_sfs[index].push_back(mes);
 
   // Parse all SA entries from the SA tag (one read may have multiple
-  // supplementary alignments, e.g. complex rearrangements).
+  // supplementary alignments, e.g. complex rearrangements). sa_all keeps every
+  // well-formed entry, whatever its mapq, to tell which segment is next to a
+  // clip; sa_entries only those with mapq >= min_mapq, the usable ones.
   bool primary_reverse = (aln->core.flag & BAM_FREVERSE) != 0;
-  vector<SAEntry> sa_entries;
+  vector<SAEntry> sa_all, sa_entries;
   uint8_t *sa_tag = bam_aux_get(aln, "SA");
   if (sa_tag != NULL) {
     string sa_str(bam_aux2Z(sa_tag));
@@ -529,8 +531,11 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
       if (e == string::npos) break;
       if (e > s) {
         SAEntry sae;
-        if (parse_sa_entry(sa_str.substr(s, e - s), config->min_mapq, sae))
-          sa_entries.push_back(sae);
+        if (parse_sa_entry(sa_str.substr(s, e - s), 0, sae)) {
+          sa_all.push_back(sae);
+          if (sae.mapq >= config->min_mapq)
+            sa_entries.push_back(sae);
+        }
       }
       s = e + 1;
     }
@@ -651,13 +656,18 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     c.ins_seq = std::move(ins);
   };
 
-  // Pick the SA whose query span is most adjacent to the clip on the read
-  // (ties: higher mapq, then longer SA reference span).
+  // The SA whose query span is most adjacent to the clip on the read (ties:
+  // higher mapq, then longer SA reference span), among ALL the entries: it is
+  // the segment joined to the clip, the partner of the junction. If its mapq
+  // is below min_mapq the partner is unknown and the clip gets no SA (-1). The
+  // next usable SA along the read is not a substitute: it is joined to that
+  // unplaced segment, not to the clip, and would predict a junction that is
+  // not there.
   auto pick_best_sa = [&](uint target, bool match_end) -> int {
     int best = -1;
     long long best_dist = 0;
-    for (size_t k = 0; k < sa_entries.size(); k++) {
-      auto span = sa_qspan_in_primary(sa_entries[k]);
+    for (size_t k = 0; k < sa_all.size(); k++) {
+      auto span = sa_qspan_in_primary(sa_all[k]);
       long long d = match_end
           ? abs((long long)span.second - (long long)target)
           : abs((long long)span.first - (long long)target);
@@ -665,20 +675,22 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
         best = (int)k;
         best_dist = d;
       } else if (d == best_dist) {
-        const SAEntry &b = sa_entries[best];
-        const SAEntry &c = sa_entries[k];
+        const SAEntry &b = sa_all[best];
+        const SAEntry &c = sa_all[k];
         if (c.mapq > b.mapq ||
             (c.mapq == b.mapq && c.ref_len > b.ref_len))
           best = (int)k;
       }
     }
+    if (best >= 0 && sa_all[best].mapq < config->min_mapq)
+      return -1;
     return best;
   };
 
   if (lclip.second > 0) {
-    int best = sa_entries.empty() ? -1 : pick_best_sa(primary_q_start, true);
+    int best = sa_all.empty() ? -1 : pick_best_sa(primary_q_start, true);
     if (best >= 0) {
-      const SAEntry &sa = sa_entries[best];
+      const SAEntry &sa = sa_all[best];
       Clip c(qname, chrom, lclip.first, lclip.second, true, primary_reverse,
              sa.reverse, sa.chrom, sa.pos, sa.ref_len, sa.query_start,
              sa.query_len);
@@ -690,9 +702,9 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     }
   }
   if (rclip.second > 0) {
-    int best = sa_entries.empty() ? -1 : pick_best_sa(primary_q_end, false);
+    int best = sa_all.empty() ? -1 : pick_best_sa(primary_q_end, false);
     if (best >= 0) {
-      const SAEntry &sa = sa_entries[best];
+      const SAEntry &sa = sa_all[best];
       Clip c(qname, chrom, rclip.first, rclip.second, false, primary_reverse,
              sa.reverse, sa.chrom, sa.pos, sa.ref_len, sa.query_start,
              sa.query_len);
