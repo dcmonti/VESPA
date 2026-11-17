@@ -15,6 +15,14 @@ namespace {
 // ~20 bp.
 constexpr uint CHAIN_MAX_QGAP = 50;
 
+// Min mapq of a bracketed segment (see `bracketed` in extend_alignment). Below
+// it the aligner has an equally good or nearly equally good placement
+// elsewhere, so the segment's position does not locate its junctions.
+#ifndef BRACKET_MIN_MAPQ_VALUE
+#define BRACKET_MIN_MAPQ_VALUE 1
+#endif
+constexpr int BRACKET_MIN_MAPQ = BRACKET_MIN_MAPQ_VALUE;
+
 struct SAEntry {
   string chrom;
   uint pos;       // 1-based (SAM spec)
@@ -435,7 +443,8 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
         return false;
       const ReadSeg &l = read_segs[i - 1], &m = read_segs[i],
                     &r = read_segs[i + 1];
-      return usable(l) && usable(r) && qgap(l.qe, m.qs) <= CHAIN_MAX_QGAP &&
+      return sa_all[sa_idx].mapq >= BRACKET_MIN_MAPQ && usable(l) &&
+             usable(r) && qgap(l.qe, m.qs) <= CHAIN_MAX_QGAP &&
              qgap(m.qe, r.qs) <= CHAIN_MAX_QGAP;
     }
     return false;
