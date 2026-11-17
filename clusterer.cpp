@@ -7,10 +7,12 @@
 
 namespace {
 
-// Max query gap (or overlap) between two consecutive supplementary segments for
-// their junction to be considered (see ChainJunction). A larger gap hides an
-// unaligned piece of the read (too short for an SA, or below min_mapq), so the
-// junction is composite. Real junctions have gaps up to ~20 bp.
+// Max query gap (or overlap) between two consecutive segments of a read for
+// their junction to be considered (see ChainJunction), and for a segment below
+// min_mapq to count as bracketed by its neighbours. A larger gap hides an
+// unaligned piece of the read (too short for an SA, or below min_mapq and not
+// bracketed), so the junction is composite. Real junctions have gaps up to
+// ~20 bp.
 constexpr uint CHAIN_MAX_QGAP = 50;
 
 struct SAEntry {
@@ -327,10 +329,10 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
 
   // Parse all SA entries from the SA tag (one read may have multiple
   // supplementary alignments, e.g. complex rearrangements). sa_all keeps every
-  // well-formed entry, whatever its mapq, to tell which segment is next to a
-  // clip; sa_entries only those with mapq >= min_mapq, the usable ones.
+  // well-formed entry, whatever its mapq: which segment is next to a clip, and
+  // whether it can be used, is decided below (pick_best_sa, `bracketed`).
   bool primary_reverse = (aln->core.flag & BAM_FREVERSE) != 0;
-  vector<SAEntry> sa_all, sa_entries;
+  vector<SAEntry> sa_all;
   uint8_t *sa_tag = bam_aux_get(aln, "SA");
   if (sa_tag != NULL) {
     string sa_str(bam_aux2Z(sa_tag));
@@ -340,11 +342,8 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
       if (e == string::npos) break;
       if (e > s) {
         SAEntry sae;
-        if (parse_sa_entry(sa_str.substr(s, e - s), 0, sae)) {
+        if (parse_sa_entry(sa_str.substr(s, e - s), 0, sae))
           sa_all.push_back(sae);
-          if (sae.mapq >= config->min_mapq)
-            sa_entries.push_back(sae);
-        }
       }
       s = e + 1;
     }
@@ -403,13 +402,53 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     return best;
   };
 
-  // The partner of a clip: the adjacent SA. If its mapq is below min_mapq the
-  // partner is unknown and the clip gets no SA (-1). The next usable SA along
-  // the read is not a substitute: it is joined to that unplaced segment, not to
-  // the clip, and would predict a junction that is not there.
+  // Segments of the read in query order (primary and every SA entry), to tell
+  // whether a segment below min_mapq is anchored on both sides.
+  struct ReadSeg {
+    uint qs, qe;
+    int sa; // index in sa_all, -1 for the primary
+  };
+  vector<ReadSeg> read_segs;
+  read_segs.push_back({primary_q_start, primary_q_end, -1});
+  for (size_t k = 0; k < sa_all.size(); ++k) {
+    auto span = sa_qspan_in_primary(sa_all[k]);
+    read_segs.push_back({span.first, span.second, (int)k});
+  }
+  sort(read_segs.begin(), read_segs.end(),
+       [](const ReadSeg &a, const ReadSeg &b) {
+         return a.qs != b.qs ? a.qs < b.qs : a.sa < b.sa;
+       });
+  auto usable = [&](const ReadSeg &g) {
+    return g.sa < 0 || sa_all[g.sa].mapq >= config->min_mapq;
+  };
+  auto qgap = [](uint a, uint b) { return a > b ? a - b : b - a; };
+  // A segment below min_mapq is placed with too little confidence to show by
+  // itself that the read joins two loci. When the segments next to it on the
+  // read (the primary or usable SAs, CHAIN_MAX_QGAP apart at most) are usable,
+  // those anchors already show the rearrangement, and the segment only tells
+  // where its junctions are: it is "bracketed" and used as a partner.
+  auto bracketed = [&](int sa_idx) -> bool {
+    for (size_t i = 0; i < read_segs.size(); ++i) {
+      if (read_segs[i].sa != sa_idx)
+        continue;
+      if (i == 0 || i + 1 >= read_segs.size())
+        return false;
+      const ReadSeg &l = read_segs[i - 1], &m = read_segs[i],
+                    &r = read_segs[i + 1];
+      return usable(l) && usable(r) && qgap(l.qe, m.qs) <= CHAIN_MAX_QGAP &&
+             qgap(m.qe, r.qs) <= CHAIN_MAX_QGAP;
+    }
+    return false;
+  };
+
+  // The partner of a clip: the adjacent SA. If its mapq is below min_mapq and
+  // it is not bracketed, the partner is unknown and the clip gets no SA (-1).
+  // The next usable SA along the read is not a substitute: it is joined to that
+  // unplaced segment, not to the clip, and would predict a junction that is not
+  // there.
   auto pick_best_sa = [&](uint target, bool match_end) -> int {
     int best = adjacent_sa(target, match_end);
-    if (best >= 0 && sa_all[best].mapq < config->min_mapq)
+    if (best >= 0 && sa_all[best].mapq < config->min_mapq && !bracketed(best))
       return -1;
     return best;
   };
@@ -656,21 +695,21 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
   // All spans are in the primary's frame (sa_qspan_in_primary; the SFS were
   // moved into it above), where the primary is forward and an SA is reversed
   // iff its strand differs from the primary's.
-  if (config->clipped && sa_entries.size() >= 2 && !unplaced_sfs.empty()) {
+  if (config->clipped && sa_all.size() >= 2 && !unplaced_sfs.empty()) {
     struct Seg {
       uint qs, qe;
       const SAEntry *sa;
     };
+    // Usable segments and bracketed ones (see `bracketed`); the primary takes
+    // part only as a separator: a junction touching it is a clip, already
+    // handled below.
     vector<Seg> segs;
-    for (const SAEntry &sa : sa_entries) {
-      auto span = sa_qspan_in_primary(sa);
-      segs.push_back({span.first, span.second, &sa});
+    for (const ReadSeg &g : read_segs) {
+      if (g.sa < 0)
+        segs.push_back({g.qs, g.qe, nullptr});
+      else if (usable(g) || bracketed(g.sa))
+        segs.push_back({g.qs, g.qe, &sa_all[g.sa]});
     }
-    // The primary takes part only as a separator: a junction touching it is a
-    // clip, already handled below.
-    segs.push_back({primary_q_start, primary_q_end, nullptr});
-    sort(segs.begin(), segs.end(),
-         [](const Seg &a, const Seg &b) { return a.qs < b.qs; });
     for (size_t k = 0; k + 1 < segs.size(); ++k) {
       const Seg &a = segs[k];
       const Seg &b = segs[k + 1];
