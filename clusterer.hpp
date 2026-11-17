@@ -157,6 +157,8 @@ private:
   uint s_unplaced = 0; // SFS skipped since no first base can be placed
   uint e_unplaced = 0; // SFS skipped since no last base can be placed
   uint unknown = 0;    // SFS skipped due to (still) unknown reason
+  uint sa_overlap = 0; // placed SFS sent to the clips: they run into the
+                       // bases the primary shares with its joined segment
   uint unextended = 0; // SFS skipped since cannot be extended using kmers
   uint small_clusters =
       0; // number of clusters before extension  with low support

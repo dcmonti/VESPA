@@ -3,6 +3,7 @@
 #include "io_check.hpp"
 
 #include <fstream>
+#include <limits>
 #include <unordered_set>
 
 namespace {
@@ -13,20 +14,17 @@ constexpr uint SA_VOTE_POS_TOL = 200;
 // (see ClipBndCand). Most such clusters are single reads; without a floor any
 // repeat pile-up could be promoted by a few spurious partners.
 constexpr uint CLIP_BND_RESCUE_MIN_W = 3;
-// Rescue only clusters whose SA-carrying reads are >= 1/N of the cluster: a
-// mappability pile-up has many unrelated clips and few SA reads (e.g. 6/20 vs
-// 6/6 for a true junction).
-constexpr uint CLIP_BND_RESCUE_MIN_SA_FRAC_INV = 2; // nsa*2 >= w
-// A losing SA group is emitted as its own breakend when it clears
-// min_cluster_weight alone and holds >= this percent of the winner's count, so
-// a cluster folding two junctions to different partners calls both.
-constexpr uint MULTI_GROUP_MIN_PCT = 30;
+// Rescue only clusters whose SA-carrying reads are >= 1/N of the clips around
+// them (pile_w, whatever the partner): a mappability pile-up has many unrelated
+// clips and few SA reads (e.g. 6/20 vs 6/6 for a true junction).
+constexpr uint CLIP_BND_RESCUE_MIN_SA_FRAC_INV = 2; // nsa*2 >= pile_w
 // Same-chromosome, opposite-strand split alignments whose ends are at least
 // this far apart (bp) are emitted as a BND instead of one INV spanning the
 // whole gap. Same-strand events are unaffected.
 constexpr uint MIN_BND_DIST = 5000000;
-// Radius of the clip clusters (bp); also how far apart two SA groups of one
-// breakend may put their junctions and still count as the same breakend.
+// Largest spread (bp) of the clip positions, and of the partner junctions,
+// within one clip cluster; two SA groups of one breakend may put their
+// junctions this far apart and still count as the same breakend.
 constexpr uint CLIP_CLUSTER_R = 1000;
 
 // Median of a per-read statistic: robust to the occasional mismapped outlier.
@@ -477,132 +475,242 @@ vector<Clip> Clipper::filter_lowcovered(const vector<Clip> &clips,
   return filtered_clips;
 }
 
-// Cluster clips by proximity. Clustering is performed independently for each
-// chromosome so that nearby positions on different chroms cannot be merged.
-// TODO: this might be too slow
+// Cluster clips by junction, independently for each chromosome. The unit is
+// one SA vote group of a combined clip: the reads of that clip position whose
+// supplementary segment joins the same partner (chromosome, relative
+// orientation, junction). Two units share a cluster only if they have the same
+// partner chromosome and orientation, and the cluster keeps both its clip
+// positions and its partner junctions within r of each other (complete
+// linkage on the two coordinates). Junctions to different partners are
+// different clusters whatever their read counts, so a breakend close to a
+// stronger one keeps its own reads. Reads without a usable SA have no partner:
+// they join, as weight, the cluster with most split reads whose clip positions
+// stay within r with them, or cluster on position alone when there is none.
 vector<Clip> Clipper::cluster(const vector<Clip> &clips, uint r,
                               const char *side) {
   const bool dump = !Configuration::getInstance()->clip_clusters.empty();
-  unordered_map<string, vector<Clip>> by_chrom;
+  unordered_map<string, vector<const Clip *>> by_chrom;
   for (const Clip &c : clips)
-    by_chrom[c.chrom].push_back(c);
+    by_chrom[c.chrom].push_back(&c);
+  // Chromosomes in a fixed order, so the output does not depend on hashing.
+  vector<string> chroms;
+  for (const auto &kv : by_chrom)
+    chroms.push_back(kv.first);
+  sort(chroms.begin(), chroms.end());
+
+  struct Unit {
+    uint p;
+    const Clip *c;
+    SAGroup g;            // partner (SA units only)
+    vector<string> names; // reads of the unit
+  };
+  struct Group {
+    uint pmin, pmax;
+    uint jmin, jmax; // partner junctions (SA clusters only)
+    uint sa_reads;   // split reads
+    vector<int> units;     // SA units
+    vector<int> nosa;      // attached units without SA
+  };
+  auto rel = [](const SAGroup &g) { return g.primary_reverse != g.sa_reverse; };
 
   vector<Clip> clusters;
-  for (auto &kv : by_chrom) {
-    map<uint, Clip> clusters_by_pos;
-    map<uint, vector<SAGroup>> sa_votes_by_pos;
-    vector<Clip> extras;
-    for (const Clip &c : kv.second) {
-      bool found = false;
-      for (map<uint, Clip>::iterator it = clusters_by_pos.begin();
-           it != clusters_by_pos.end(); ++it) {
-        // Add on the other side: `it->first - r` underflows for keys < r.
-        if (c.p + r >= it->first && c.p <= it->first + r) {
-          found = true;
-          it->second.l = max(it->second.l, c.l);
-          it->second.w += c.w;
-          if (!c.names.empty())
-            append_names(it->second.names, c.names);
-          else
-            append_name(it->second.names, c.name);
-          if (c.sa_has_info) {
-            if (!c.sa_names.empty())
-              append_names(it->second.sa_names, c.sa_names);
-            else
-              append_name(it->second.sa_names, c.name);
-          }
-          sa_vote_add(sa_votes_by_pos[it->first], c);
-          // One clip belongs to ONE cluster (the leftmost covering it), or
-          // its weight and votes would be counted twice.
-          break;
+  for (const string &chrom : chroms) {
+    const vector<const Clip *> &cs = by_chrom[chrom];
+    vector<Unit> sa_units, nosa_units;
+    for (const Clip *c : cs) {
+      vector<SAGroup> gs;
+      sa_vote_add(gs, *c);
+      unordered_set<string> sa_reads;
+      for (const SAGroup &g : gs) {
+        sa_units.push_back({c->p, c, g, g.names});
+        for (const string &n : g.names)
+          sa_reads.insert(n);
+      }
+      vector<string> rest;
+      if (!c->names.empty()) {
+        for (const string &n : c->names)
+          if (!sa_reads.count(n))
+            rest.push_back(n);
+      } else if (!c->name.empty() && !sa_reads.count(c->name)) {
+        rest.push_back(c->name);
+      }
+      if (!rest.empty())
+        nosa_units.push_back({c->p, c, SAGroup(), rest});
+    }
+    // Deterministic order: clip position, then partner.
+    sort(sa_units.begin(), sa_units.end(), [&](const Unit &a, const Unit &b) {
+      if (a.p != b.p) return a.p < b.p;
+      if (a.g.sa_chrom != b.g.sa_chrom) return a.g.sa_chrom < b.g.sa_chrom;
+      if (rel(a.g) != rel(b.g)) return rel(a.g) < rel(b.g);
+      if (a.g.junction != b.g.junction) return a.g.junction < b.g.junction;
+      return a.g.names < b.g.names;
+    });
+    sort(nosa_units.begin(), nosa_units.end(), [](const Unit &a, const Unit &b) {
+      if (a.p != b.p) return a.p < b.p;
+      return a.names < b.names;
+    });
+
+    // Split reads: complete linkage on (clip position, partner junction) with
+    // the same partner chromosome and orientation. Units come in position
+    // order, so a cluster whose first position is more than r behind can take
+    // no further unit.
+    vector<Group> groups;
+    vector<int> active;
+    for (int ui = 0; ui < (int)sa_units.size(); ++ui) {
+      const Unit &u = sa_units[ui];
+      vector<int> still;
+      for (int gi : active)
+        if (u.p <= groups[gi].pmin + r)
+          still.push_back(gi);
+      active.swap(still);
+      int best = -1;
+      long long best_span = 0;
+      for (int gi : active) {
+        const Group &g = groups[gi];
+        const SAGroup &first = sa_units[g.units.front()].g;
+        if (first.sa_chrom != u.g.sa_chrom || rel(first) != rel(u.g))
+          continue;
+        const uint jlo = min(g.jmin, u.g.junction);
+        const uint jhi = max(g.jmax, u.g.junction);
+        if (jhi - jlo > r)
+          continue;
+        const long long span =
+            max((long long)(u.p - g.pmin), (long long)(jhi - jlo));
+        if (best < 0 || span < best_span) {
+          best = gi;
+          best_span = span;
         }
       }
-      if (!found) {
-        Clip seed = c;
-        seed.sa_has_info = false;
-        clusters_by_pos[c.p] = seed;
-        sa_vote_add(sa_votes_by_pos[c.p], c);
+      if (best < 0) {
+        groups.push_back({u.p, u.p, u.g.junction, u.g.junction, 0, {}, {}});
+        best = (int)groups.size() - 1;
+        active.push_back(best);
       }
+      Group &g = groups[best];
+      g.pmax = max(g.pmax, u.p);
+      g.jmin = min(g.jmin, u.g.junction);
+      g.jmax = max(g.jmax, u.g.junction);
+      g.sa_reads += u.g.count;
+      g.units.push_back(ui);
+    }
+    const size_t n_sa_groups = groups.size();
+
+    // Reads without SA: to the split-read cluster with most reads whose clip
+    // positions stay within r (ties: the earliest), else by position alone.
+    // Split-read clusters were created in position order, so their first
+    // positions are sorted and only those within r of the unit are looked at.
+    size_t lo = 0;
+    size_t nosa_first = groups.size(); // oldest position-only cluster still open
+    for (int ui = 0; ui < (int)nosa_units.size(); ++ui) {
+      const Unit &u = nosa_units[ui];
+      while (lo < n_sa_groups && groups[lo].pmin + r < u.p)
+        ++lo;
+      int best = -1;
+      for (size_t gi = lo; gi < n_sa_groups && groups[gi].pmin <= u.p + r; ++gi) {
+        const Group &g = groups[gi];
+        if (max(g.pmax, u.p) - min(g.pmin, u.p) > r)
+          continue;
+        if (best < 0 || g.sa_reads > groups[best].sa_reads)
+          best = (int)gi;
+      }
+      if (best < 0) {
+        while (nosa_first < groups.size() && groups[nosa_first].pmin + r < u.p)
+          ++nosa_first;
+        if (nosa_first < groups.size())
+          best = (int)nosa_first;
+      }
+      if (best < 0) {
+        groups.push_back({u.p, u.p, 0, 0, 0, {}, {}});
+        best = (int)groups.size() - 1;
+      }
+      if ((size_t)best >= n_sa_groups)
+        groups[best].pmax = max(groups[best].pmax, u.p);
+      groups[best].nosa.push_back(ui);
     }
 
-    for (map<uint, Clip>::iterator it = clusters_by_pos.begin();
-         it != clusters_by_pos.end(); ++it) {
+    // Local pile-up of each cluster: reads of every unit, SA or not, whose
+    // clip lies within r of the cluster's positions.
+    vector<pair<uint, uint>> all_pos; // (position, reads)
+    for (const Unit &u : sa_units)
+      all_pos.push_back({u.p, (uint)u.names.size()});
+    for (const Unit &u : nosa_units)
+      all_pos.push_back({u.p, (uint)u.names.size()});
+    sort(all_pos.begin(), all_pos.end());
+    vector<uint> cum(all_pos.size() + 1, 0);
+    for (size_t k = 0; k < all_pos.size(); ++k)
+      cum[k + 1] = cum[k] + all_pos[k].second;
+    auto pile = [&](uint lo_p, uint hi_p) -> uint {
+      auto a = lower_bound(all_pos.begin(), all_pos.end(),
+                           make_pair(lo_p, (uint)0));
+      auto b = upper_bound(all_pos.begin(), all_pos.end(),
+                           make_pair(hi_p, numeric_limits<uint>::max()));
+      return cum[b - all_pos.begin()] - cum[a - all_pos.begin()];
+    };
+
+    for (const Group &g : groups) {
+      const Unit &u0 =
+          g.units.empty() ? nosa_units[g.nosa.front()] : sa_units[g.units.front()];
+      Clip out = *u0.c;
+      out.donor = false;
+      out.name.clear();
+      out.names.clear();
+      out.sa_names.clear();
+      out.sa_groups.clear();
+      out.sa_has_info = false;
+      out.sa_w = 0;
+      out.sa_total = 0;
+      out.pile_w = 0;
+      out.dq = 0;
+      out.dqs.clear();
+      out.ins_seq.clear();
+      out.p = g.pmin;
+      out.l = 0;
+      vector<SAGroup> gs;
+      for (int ui : g.units) {
+        const Unit &u = sa_units[ui];
+        sa_group_add(gs, u.g);
+        append_names(out.names, u.names);
+        out.l = max(out.l, u.c->l);
+      }
+      for (int ui : g.nosa) {
+        const Unit &u = nosa_units[ui];
+        append_names(out.names, u.names);
+        out.l = max(out.l, u.c->l);
+      }
+      out.w = (uint)out.names.size();
+      out.pile_w = pile(g.pmin > r ? g.pmin - r : 0, g.pmax + r);
       SAGroup winner;
       int widx = -1;
-      const vector<SAGroup> &gs = sa_votes_by_pos[it->first];
-      if (sa_vote_winner(gs, kv.first, it->first, winner, &widx)) {
-        apply_sa_winner(it->second, winner, gs, r);
-        // Emit at the winning group's clips; the key stays the seed.
+      if (sa_vote_winner(gs, chrom, out.p, winner, &widx)) {
+        apply_sa_winner(out, winner, gs, r);
+        // Emit at the winning group's clips.
         if (!winner.ps.empty())
-          it->second.p = (uint)median_int(winner.ps);
-        // SA reads of the groups counted in sa_total only: a read whose SA
-        // points at another partner is not support for this junction.
-        vector<string> sa_names;
-        for (const SAGroup &g : gs)
-          if (sa_same_breakend(g, winner, r))
-            append_names(sa_names, g.names);
-        it->second.sa_names = sa_names;
-      }
-      it->second.sa_groups.clear();
-      // Losing groups strong enough to be a junction of their own, except
-      // degenerate ones and those of the winner's own breakend (same SA chrom
-      // and relative orientation, within r: already counted in sa_total).
-      vector<int> extra_idx;
-      if (widx >= 0) {
-        const uint min_cw = Configuration::getInstance()->min_cluster_weight;
-        for (uint gi = 0; gi < gs.size(); ++gi) {
-          const SAGroup &g = gs[gi];
-          if ((int)gi == widx || g.count < min_cw ||
-              g.count * 100 < winner.count * MULTI_GROUP_MIN_PCT ||
-              g.ps.empty() || sa_group_degenerate(g, kv.first, it->first))
-            continue;
-          if (sa_same_breakend(g, winner, r))
-            continue;
-          Clip extra = it->second;
-          extra.names = g.names;
-          extra.sa_names = g.names;
-          extra.w = g.count;
-          apply_sa_winner(extra, g, vector<SAGroup>{g}, r);
-          extra.p = (uint)median_int(g.ps);
-          extras.push_back(extra);
-          extra_idx.push_back((int)gi);
-        }
+          out.p = (uint)median_int(winner.ps);
+        for (const SAGroup &h : gs)
+          if (sa_same_breakend(h, winner, r))
+            append_names(out.sa_names, h.names);
       }
       if (dump && !gs.empty()) {
-        // Every competing group; local buffer, one critical section (the L
-        // and R sides run concurrently).
         string buf;
         for (uint gi = 0; gi < gs.size(); ++gi) {
-          const SAGroup &g = gs[gi];
-          buf += string(side) + "\t" + kv.first + ":" +
-                 to_string(it->first + 1) + "\t" + to_string(gs.size()) +
-                 "\t" + to_string(gi) + "\t" + g.sa_chrom + ":" +
-                 to_string(g.sa_pos) + "\t" + to_string(g.sa_ref_len) + "\t" +
-                 to_string(g.sa_query_start) + "\t" +
-                 to_string(g.sa_query_len) + "\t" +
-                 strands_to_string(g.primary_reverse, g.sa_reverse) + "\t" +
-                 to_string(g.junction) + "\t" + to_string(g.count) + "\t" +
-                 to_string(median_int(g.dqs)) + "\t" +
-                 (sa_group_degenerate(g, kv.first, it->first) ? "DEG" : ".") +
-                 "\t" +
-                 ((int)gi == widx
-                      ? "WIN"
-                      : (find(extra_idx.begin(), extra_idx.end(), (int)gi) !=
-                                 extra_idx.end()
-                             ? "EXTRA"
-                             : ".")) +
-                 "\t" +
-                 to_string(median_int(g.ps) + 1) + "\n";
+          const SAGroup &h = gs[gi];
+          buf += string(side) + "\t" + chrom + ":" + to_string(g.pmin + 1) +
+                 "\t" + to_string(gs.size()) + "\t" + to_string(gi) + "\t" +
+                 h.sa_chrom + ":" + to_string(h.sa_pos) + "\t" +
+                 to_string(h.sa_ref_len) + "\t" + to_string(h.sa_query_start) +
+                 "\t" + to_string(h.sa_query_len) + "\t" +
+                 strands_to_string(h.primary_reverse, h.sa_reverse) + "\t" +
+                 to_string(h.junction) + "\t" + to_string(h.count) + "\t" +
+                 to_string(median_int(h.dqs)) + "\t" +
+                 (sa_group_degenerate(h, chrom, g.pmin) ? "DEG" : ".") + "\t" +
+                 ((int)gi == widx ? "WIN" : ".") + "\t" +
+                 to_string(median_int(h.ps) + 1) + "\n";
         }
 #pragma omp critical(vote_dump)
         vote_dump.push_back(buf);
       }
-      clusters.push_back(it->second);
+      clusters.push_back(out);
     }
-    if (!extras.empty())
-      spdlog::info("[CLIP_MULTI][{}] {}: {} extra breakends from losing SA groups",
-                   side, kv.first, extras.size());
-    clusters.insert(clusters.end(), extras.begin(), extras.end());
   }
   return clusters;
 }
@@ -1206,7 +1314,8 @@ void Clipper::call(int threads,
        bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
          if (!donor && as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
-      lc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= lc.w) {
+      lc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >=
+          (lc.pile_w ? lc.pile_w : lc.w)) {
            ClipBndCand bc;
            bc.chrom = chrom;
            bc.p = lc.p;
@@ -1430,7 +1539,8 @@ void Clipper::call(int threads,
        bool sub = false;
        if (eff_w < Configuration::getInstance()->min_cluster_weight) {
          if (!donor && as_bnd && eff_w >= CLIP_BND_RESCUE_MIN_W &&
-      rc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >= rc.w) {
+      rc.sa_names.size() * CLIP_BND_RESCUE_MIN_SA_FRAC_INV >=
+          (rc.pile_w ? rc.pile_w : rc.w)) {
            ClipBndCand bc;
            bc.chrom = chrom;
            bc.p = rc.p;

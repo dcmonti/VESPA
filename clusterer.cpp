@@ -139,6 +139,10 @@ void Clusterer::run() {
   });
   spdlog::info("{}/{}/{} unplaced SFSs. {} erroneus SFSs. {} clipped SFSs.",
                unplaced, s_unplaced, e_unplaced, unknown, clips.size());
+  spdlog::info("[CLIP_SA_OVERLAP] {} SFSs placed on the primary but running "
+               "into the bases it shares with the joined segment: sent to the "
+               "clips.",
+               sa_overlap);
 
   // 2. Cluster SFSs by proximity
   spdlog::info("Clustering {} SFSs..", extended_SFSs.size());
@@ -320,6 +324,122 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     sort(read_sfss.begin(), read_sfss.end(),
          [](const SFS &a, const SFS &b) { return a.qs < b.qs; });
   }
+
+  // Parse all SA entries from the SA tag (one read may have multiple
+  // supplementary alignments, e.g. complex rearrangements). sa_all keeps every
+  // well-formed entry, whatever its mapq, to tell which segment is next to a
+  // clip; sa_entries only those with mapq >= min_mapq, the usable ones.
+  bool primary_reverse = (aln->core.flag & BAM_FREVERSE) != 0;
+  vector<SAEntry> sa_all, sa_entries;
+  uint8_t *sa_tag = bam_aux_get(aln, "SA");
+  if (sa_tag != NULL) {
+    string sa_str(bam_aux2Z(sa_tag));
+    size_t s = 0;
+    while (s < sa_str.size()) {
+      size_t e = sa_str.find(';', s);
+      if (e == string::npos) break;
+      if (e > s) {
+        SAEntry sae;
+        if (parse_sa_entry(sa_str.substr(s, e - s), 0, sae)) {
+          sa_all.push_back(sae);
+          if (sae.mapq >= config->min_mapq)
+            sa_entries.push_back(sae);
+        }
+      }
+      s = e + 1;
+    }
+  }
+
+  // Compute primary's aligned query span from CIGAR (independent of SFS).
+  uint read_len = aln->core.l_qseq;
+  uint primary_q_start = 0;
+  uint primary_q_end = read_len;
+  if (aln->core.n_cigar > 0) {
+    uint first_op = bam_cigar_op(*(cigar + 0));
+    uint first_l = bam_cigar_oplen(*(cigar + 0));
+    if (first_op == BAM_CSOFT_CLIP || first_op == BAM_CHARD_CLIP)
+      primary_q_start = first_l;
+    uint last_op = bam_cigar_op(*(cigar + aln->core.n_cigar - 1));
+    uint last_l = bam_cigar_oplen(*(cigar + aln->core.n_cigar - 1));
+    if (last_op == BAM_CSOFT_CLIP || last_op == BAM_CHARD_CLIP)
+      primary_q_end = (read_len > last_l) ? (read_len - last_l) : 0;
+  }
+
+  // Convert an SA's query span into the primary's read orientation, so we can
+  // compare it against primary_q_start / primary_q_end directly. SA CIGAR is
+  // expressed in SA's own aligned orientation; if SA strand differs from primary,
+  // its query coordinates need to be flipped onto the primary frame.
+  auto sa_qspan_in_primary = [&](const SAEntry &sa) -> pair<uint, uint> {
+    if (sa.reverse == primary_reverse)
+      return {sa.query_start, sa.query_start + sa.query_len};
+    uint sa_end = sa.query_start + sa.query_len;
+    uint flipped_end = (read_len > sa.query_start) ? (read_len - sa.query_start) : 0;
+    uint flipped_start = (read_len > sa_end) ? (read_len - sa_end) : 0;
+    return {flipped_start, flipped_end};
+  };
+
+  // The SA whose query span is most adjacent to a primary end on the read
+  // (ties: higher mapq, then longer SA reference span), among ALL the entries:
+  // it is the segment joined to the primary there, whatever its mapq.
+  auto adjacent_sa = [&](uint target, bool match_end) -> int {
+    int best = -1;
+    long long best_dist = 0;
+    for (size_t k = 0; k < sa_all.size(); k++) {
+      auto span = sa_qspan_in_primary(sa_all[k]);
+      long long d = match_end
+          ? abs((long long)span.second - (long long)target)
+          : abs((long long)span.first - (long long)target);
+      if (best < 0 || d < best_dist) {
+        best = (int)k;
+        best_dist = d;
+      } else if (d == best_dist) {
+        const SAEntry &b = sa_all[best];
+        const SAEntry &c = sa_all[k];
+        if (c.mapq > b.mapq ||
+            (c.mapq == b.mapq && c.ref_len > b.ref_len))
+          best = (int)k;
+      }
+    }
+    return best;
+  };
+
+  // The partner of a clip: the adjacent SA. If its mapq is below min_mapq the
+  // partner is unknown and the clip gets no SA (-1). The next usable SA along
+  // the read is not a substitute: it is joined to that unplaced segment, not to
+  // the clip, and would predict a junction that is not there.
+  auto pick_best_sa = [&](uint target, bool match_end) -> int {
+    int best = adjacent_sa(target, match_end);
+    if (best >= 0 && sa_all[best].mapq < config->min_mapq)
+      return -1;
+    return best;
+  };
+
+  // Query interval shared by the primary and the segment joined to it at each
+  // soft-clipped end, in the primary's frame: [lov_s, lov_e) at the left end,
+  // [rov_s, rov_e) at the right end; empty when the two segments do not
+  // overlap on the read. The aligner gives these bases to both segments, so
+  // the junction lies inside them.
+  uint lov_s = 0, lov_e = 0, rov_s = 0, rov_e = 0;
+  if (config->clipped && !sa_all.empty() && aln->core.n_cigar > 0) {
+    if (bam_cigar_op(*(cigar + 0)) == BAM_CSOFT_CLIP) {
+      int k = adjacent_sa(primary_q_start, true);
+      auto span = sa_qspan_in_primary(sa_all[k]);
+      // the segment must continue the read past the clip, not lie inside it
+      if (span.first < primary_q_start && span.second > primary_q_start) {
+        lov_s = primary_q_start;
+        lov_e = span.second;
+      }
+    }
+    if (bam_cigar_op(*(cigar + aln->core.n_cigar - 1)) == BAM_CSOFT_CLIP) {
+      int k = adjacent_sa(primary_q_end, false);
+      auto span = sa_qspan_in_primary(sa_all[k]);
+      if (span.second > primary_q_end && span.first < primary_q_end) {
+        rov_s = span.first;
+        rov_e = primary_q_end;
+      }
+    }
+  }
+
   for (SFS &sfs : read_sfss) {
 
     int s = sfs.qs;
@@ -396,6 +516,22 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
         ++e_unplaced;
       }
       continue; // in any case, we skip this SFS
+    } else if ((lov_e > lov_s && s < (int)lov_e && e >= (int)lov_e) ||
+               (rov_e > rov_s && s < (int)rov_s && e >= (int)rov_s)) {
+      // Placed on the primary, but it runs from the bases only the primary
+      // aligns into those it shares with the segment joined to it: it crosses
+      // the junction, as an SFS running into the soft clip does when the
+      // segments do not overlap. An SFS wholly inside the shared bases does
+      // not: the read is aligned there at both loci.
+      unplaced_sfs.push_back({s, e});
+      if (lov_e > lov_s && s < (int)lov_e && e >= (int)lov_e)
+        lclip = make_pair(aln->core.pos, bam_cigar_oplen(*(cigar + 0)));
+      if (rov_e > rov_s && s < (int)rov_s && e >= (int)rov_s)
+        rclip = make_pair(bam_endpos(aln),
+                          bam_cigar_oplen(*(cigar + aln->core.n_cigar - 1)));
+#pragma omp atomic
+      ++sa_overlap;
+      continue;
     } else {
       // we placed the first and last base, so we extract the subalignment
       int last_r = refs - 1;
@@ -516,59 +652,6 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
   for (const auto &mes : merged_extended_sfs)
     _p_extended_sfs[index].push_back(mes);
 
-  // Parse all SA entries from the SA tag (one read may have multiple
-  // supplementary alignments, e.g. complex rearrangements). sa_all keeps every
-  // well-formed entry, whatever its mapq, to tell which segment is next to a
-  // clip; sa_entries only those with mapq >= min_mapq, the usable ones.
-  bool primary_reverse = (aln->core.flag & BAM_FREVERSE) != 0;
-  vector<SAEntry> sa_all, sa_entries;
-  uint8_t *sa_tag = bam_aux_get(aln, "SA");
-  if (sa_tag != NULL) {
-    string sa_str(bam_aux2Z(sa_tag));
-    size_t s = 0;
-    while (s < sa_str.size()) {
-      size_t e = sa_str.find(';', s);
-      if (e == string::npos) break;
-      if (e > s) {
-        SAEntry sae;
-        if (parse_sa_entry(sa_str.substr(s, e - s), 0, sae)) {
-          sa_all.push_back(sae);
-          if (sae.mapq >= config->min_mapq)
-            sa_entries.push_back(sae);
-        }
-      }
-      s = e + 1;
-    }
-  }
-
-  // Compute primary's aligned query span from CIGAR (independent of SFS).
-  uint read_len = aln->core.l_qseq;
-  uint primary_q_start = 0;
-  uint primary_q_end = read_len;
-  if (aln->core.n_cigar > 0) {
-    uint first_op = bam_cigar_op(*(cigar + 0));
-    uint first_l = bam_cigar_oplen(*(cigar + 0));
-    if (first_op == BAM_CSOFT_CLIP || first_op == BAM_CHARD_CLIP)
-      primary_q_start = first_l;
-    uint last_op = bam_cigar_op(*(cigar + aln->core.n_cigar - 1));
-    uint last_l = bam_cigar_oplen(*(cigar + aln->core.n_cigar - 1));
-    if (last_op == BAM_CSOFT_CLIP || last_op == BAM_CHARD_CLIP)
-      primary_q_end = (read_len > last_l) ? (read_len - last_l) : 0;
-  }
-
-  // Convert an SA's query span into the primary's read orientation, so we can
-  // compare it against primary_q_start / primary_q_end directly. SA CIGAR is
-  // expressed in SA's own aligned orientation; if SA strand differs from primary,
-  // its query coordinates need to be flipped onto the primary frame.
-  auto sa_qspan_in_primary = [&](const SAEntry &sa) -> pair<uint, uint> {
-    if (sa.reverse == primary_reverse)
-      return {sa.query_start, sa.query_start + sa.query_len};
-    uint sa_end = sa.query_start + sa.query_len;
-    uint flipped_end = (read_len > sa.query_start) ? (read_len - sa.query_start) : 0;
-    uint flipped_start = (read_len > sa_end) ? (read_len - sa_end) : 0;
-    return {flipped_start, flipped_end};
-  };
-
   // Junctions between consecutive supplementary segments crossed by an SFS.
   // All spans are in the primary's frame (sa_qspan_in_primary; the SFS were
   // moved into it above), where the primary is forward and an SA is reversed
@@ -654,37 +737,6 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
     for (long long k = 0; k < dq; k++)
       ins.push_back(seq_nt16_str[bam_seqi(seq, qs + k)]);
     c.ins_seq = std::move(ins);
-  };
-
-  // The SA whose query span is most adjacent to the clip on the read (ties:
-  // higher mapq, then longer SA reference span), among ALL the entries: it is
-  // the segment joined to the clip, the partner of the junction. If its mapq
-  // is below min_mapq the partner is unknown and the clip gets no SA (-1). The
-  // next usable SA along the read is not a substitute: it is joined to that
-  // unplaced segment, not to the clip, and would predict a junction that is
-  // not there.
-  auto pick_best_sa = [&](uint target, bool match_end) -> int {
-    int best = -1;
-    long long best_dist = 0;
-    for (size_t k = 0; k < sa_all.size(); k++) {
-      auto span = sa_qspan_in_primary(sa_all[k]);
-      long long d = match_end
-          ? abs((long long)span.second - (long long)target)
-          : abs((long long)span.first - (long long)target);
-      if (best < 0 || d < best_dist) {
-        best = (int)k;
-        best_dist = d;
-      } else if (d == best_dist) {
-        const SAEntry &b = sa_all[best];
-        const SAEntry &c = sa_all[k];
-        if (c.mapq > b.mapq ||
-            (c.mapq == b.mapq && c.ref_len > b.ref_len))
-          best = (int)k;
-      }
-    }
-    if (best >= 0 && sa_all[best].mapq < config->min_mapq)
-      return -1;
-    return best;
   };
 
   if (lclip.second > 0) {

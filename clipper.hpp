@@ -70,6 +70,9 @@ struct Clip {
   // (same event, jittered junction). sa_w gives the geometry, sa_total the
   // evidence the weight gate compares against. sa_w <= sa_total <= w.
   uint sa_total = 0;
+  // Reads clipped on this side within the cluster radius of this cluster,
+  // whatever their partner: the local pile-up the cluster sits in (0 = w).
+  uint pile_w = 0;
   // Per-read inner query bases at the junction: clip length minus the span of
   // this read's own SA (never mix with the cluster-level `l`). Signed: > 0 is
   // inserted sequence (SVINSLEN/SVINSSEQ), < 0 is microhomology (HOMLEN/HOMSEQ).
