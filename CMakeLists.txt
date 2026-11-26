@@ -174,6 +174,10 @@ set(ropebwt-src ${ROPEBWT_SOURCE_DIR}/build.c ${ROPEBWT_SOURCE_DIR}/sais-ss.c ${
 set_source_files_properties(${ropebwt-src} PROPERTIES GENERATED TRUE)
 add_library(ROPEBWT OBJECT ${ropebwt-src})
 add_dependencies(ROPEBWT ropebwt)
+# Multithreaded suffix array construction in libsais (as in ropebwt3's own
+# Makefile); without these, `index -t` only parallelizes the merge step.
+target_compile_definitions(ROPEBWT PRIVATE LIBSAIS_OPENMP)
+target_compile_options(ROPEBWT PRIVATE -fopenmp)
 
 # spdlog
 ########
