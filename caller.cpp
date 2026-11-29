@@ -978,7 +978,9 @@ void Caller::run() {
     }
     // Deduplicate clipped SVs by reciprocal overlap (RO >= 0.9, max()
     // denominator): left- and right-clip paths call the same event from
-    // opposite breakpoints.
+    // opposite breakpoints. Both ends must also lie within PARTNER_SA_TOL:
+    // RO alone tolerates 10 % of the length, which on Mb-scale events is
+    // enough to merge distinct junctions of one rearrangement.
     sort(clipped_svs.begin(), clipped_svs.end(), sv_total_order);
     vector<bool> suppressed(clipped_svs.size(), false);
     for (size_t i = 0; i < clipped_svs.size(); i++) {
@@ -991,7 +993,8 @@ void Caller::run() {
         int la = abs(a.l), lb = abs(b.l);
         int isect = max(0, min(a.s + la, b.s + lb) - max(a.s, b.s));
         double ro = (double)isect / max(la, lb);
-        if (ro >= 0.9) {
+        if (ro >= 0.9 && abs(a.s - b.s) <= PARTNER_SA_TOL &&
+            abs((a.s + la) - (b.s + lb)) <= PARTNER_SA_TOL) {
           // The survivor takes the union of reads; WEIGHT stays the
           // survivor's (copies of one pooled event carry the same).
           if (b.w > a.w) {
@@ -3154,7 +3157,10 @@ bool Caller::bnd_mate(const SV &sv, string &mate_chrom, long &mate_pos) const {
 bool Caller::excluded_by_bed_or_N(const SV &sv) const {
   const int NWIN = 100;
   // primary breakpoint(s): sv.s and sv.e cover both ends of DEL/DUP/INV.
-  if (config->bed_filter.overlaps(sv.chrom, sv.s, sv.e))
+  // Each end is tested on its own: an event whose span crosses an excluded
+  // region with both ends outside it is kept.
+  if (config->bed_filter.overlaps(sv.chrom, sv.s, sv.s) ||
+      config->bed_filter.overlaps(sv.chrom, sv.e, sv.e))
     return true;
   if (ref_has_N_near(sv.chrom, sv.s, NWIN) ||
       ref_has_N_near(sv.chrom, sv.e, NWIN))
