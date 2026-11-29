@@ -184,6 +184,10 @@ private:
   void apply_gates(vector<SV> &recs);
   // --min-vaf: flag PASS records whose tumour VAF is below it as LOWVAF.
   void apply_min_vaf(vector<SV> &recs);
+  // Typical depth of the tumour BAM (median over sampled windows), for the
+  // depth cap of --min-vaf; computed once (-1: not yet; 0: not measurable, cap off).
+  double tumour_depth();
+  double t_depth = -1;
   // Germline check for breakend-like events (BND/INV) using the split (SA)
   // alignments of the normal contigs instead of CIGAR I/D ops.
   bool is_germline_breakend(const SV &sv, int t);

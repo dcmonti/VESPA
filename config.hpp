@@ -194,6 +194,14 @@ public:
   // An explicit --min-cluster-weight without --min-vaf selects the read-count
   // rule alone: min_vaf drops to 0 in parse(). Both given: both apply.
   float min_vaf = 0.05;
+  // Depth cap of --min-vaf, fixed (not an option): in the VAF that --min-vaf
+  // tests, the locus depth NSUP+TDR counts at most this many times the typical
+  // tumour depth (median over sampled windows, Caller::tumour_depth). Above it the extra reads come from extra copies of the
+  // locus, not from extra cells: an event carried by every cell but by few of
+  // the copies of an amplified locus has a low read fraction, and the read
+  // fraction stops measuring how many cells carry it. INFO/VAF stays the
+  // uncapped NSUP/(NSUP+TDR).
+  static constexpr float min_vaf_depth_cap = 3;
   // Germline re-alignment, always on: normal reads whose CIGAR does not carry
   // the event are re-aligned with the same ksw2 as the tumour consensus, so
   // both sides fragment repeat gaps identically; against the BAM's CIGARs a

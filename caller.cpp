@@ -1350,8 +1350,11 @@ static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed) {
 //     Each side keeps its own POS: it is read off that side's primary
 //     alignments, which the other side only estimates through an SA tag. The
 //     pair gets one FILTER, PASS only if both sides passed, so a PASS-only
-//     filter downstream cannot keep half a junction. A gate verdict beats LOWVAF,
-//     which only means "would otherwise pass".
+//     filter downstream cannot keep half a junction. A gate verdict on either
+//     side wins. LOWVAF on one side only does not: it is a VAF measured on that
+//     side's locus, and the junction is one event, whose fraction the side
+//     with the lower depth measures better (a side in an amplified locus is
+//     diluted by the extra copies). So PASS + LOWVAF gives PASS.
 //   - A junction seen from one side only gets its other record BUILT from the
 //     same ALT: the locus it names, the complementary orientation, and an ALT
 //     pointing back at the observed record. It carries the observed record's
@@ -1411,7 +1414,9 @@ void Caller::pair_bnd_mates(vector<SV> &records) {
       auto rank = [](const string &f) {
         return f == "PASS" ? 0 : f == "LOWVAF" ? 1 : 2;
       };
-      const string f = rank(x.filter) >= rank(y.filter) ? x.filter : y.filter;
+      const bool vaf_only = rank(x.filter) + rank(y.filter) == 1; // PASS + LOWVAF
+      const string f = vaf_only ? string("PASS")
+                       : rank(x.filter) >= rank(y.filter) ? x.filter : y.filter;
       x.filter = f;
       y.filter = f;
     }
@@ -3089,25 +3094,95 @@ void Caller::apply_gates(vector<SV> &recs) {
 // gates: with VAF in INFO the threshold can be swept on the VCF without
 // re-running. Only PASS records are touched, so LOWVAF means "would otherwise
 // pass", and a record whose VAF could not be measured is left as it is.
+// The VAF tested here caps the locus depth at min_vaf_depth_cap times the
+// typical tumour depth (config.hpp): an event on few of the copies of an amplified
+// locus keeps the read count that the same event needs at an unamplified one.
 void Caller::apply_min_vaf(vector<SV> &recs) {
   if (config->min_vaf <= 0)
     return;
-  size_t n_low = 0, n_unmeasured = 0;
+  const double cap = Configuration::min_vaf_depth_cap * tumour_depth();
+  size_t n_low = 0, n_unmeasured = 0, n_capped = 0;
   for (SV &sv : recs) {
     if (sv.stats.vaf < 0) {
       ++n_unmeasured;
       continue;
     }
-    if (sv.filter != "PASS" || sv.stats.vaf >= config->min_vaf)
+    if (sv.filter != "PASS")
       continue;
+    // NSUP/VAF is the depth the VAF was computed on (DUP correction included).
+    const double depth = sv.stats.n_sup / sv.stats.vaf;
+    const bool capped = cap > 0 && depth > cap;
+    const double vaf = capped ? sv.stats.n_sup / cap : sv.stats.vaf;
+    if (vaf >= config->min_vaf) {
+      n_capped += capped && sv.stats.vaf < config->min_vaf;
+      continue;
+    }
     sv.filter = "LOWVAF";
     ++n_low;
     spdlog::debug("[MIN_VAF][LOWVAF] {} nsup={} tdr={} vaf={:.3f} (< {:.3f})",
-                  sv.idx, sv.stats.n_sup, sv.stats.t_ref, sv.stats.vaf,
+                  sv.idx, sv.stats.n_sup, sv.stats.t_ref, vaf,
                   config->min_vaf);
   }
-  spdlog::info("[MIN_VAF] {} LOWVAF (VAF < {}), {} without a VAF left as is",
-               n_low, config->min_vaf, n_unmeasured);
+  spdlog::info("[MIN_VAF] {} LOWVAF (VAF < {}, locus depth capped at {:.1f}), "
+               "{} kept by the cap, {} without a VAF left as is",
+               n_low, config->min_vaf, cap, n_capped, n_unmeasured);
+}
+
+// Typical tumour depth: the median depth of 10 kb windows, 30 per reference
+// sequence of at least 10 Mb, evenly spaced between 5 % and 95 % of its length.
+// A window's depth is the reference span of the non-secondary mapped records
+// inside it over its length. Windows with no reads (assembly gaps, a chromosome
+// absent from the sample) are left out. The median is not moved by amplified
+// or lost loci, nor by gains or losses of whole chromosomes. Read from
+// alignments, not from the index, so it does not depend on the index format.
+// 0 if nothing could be read: no cap.
+double Caller::tumour_depth() {
+  if (t_depth >= 0)
+    return t_depth;
+  t_depth = 0;
+  const int win = 10000, per_seq = 30;
+  samFile *f = config->bam.empty() ? nullptr : hts_open(config->bam.c_str(), "r");
+  hts_idx_t *idx = f ? sam_index_load(f, config->bam.c_str()) : nullptr;
+  bam_hdr_t *hdr = f ? sam_hdr_read(f) : nullptr;
+  vector<double> depth;
+  if (idx && hdr) {
+    bam1_t *aln = bam_init1();
+    for (int tid = 0; tid < hdr->n_targets; tid++) {
+      const long len = (long)hdr->target_len[tid];
+      if (len < 10000000)
+        continue;
+      for (int w = 0; w < per_seq; w++) {
+        const long s = (long)(len * (0.05 + 0.9 * w / (per_seq - 1))), e = s + win;
+        hts_itr_t *it = sam_itr_queryi(idx, tid, s, e);
+        if (!it)
+          continue;
+        long bases = 0;
+        while (sam_itr_next(f, it, aln) >= 0) {
+          if (aln->core.flag & (BAM_FUNMAP | BAM_FSECONDARY))
+            continue;
+          bases += max(0L, min((long)bam_endpos(aln), e) - max((long)aln->core.pos, s));
+        }
+        hts_itr_destroy(it);
+        if (bases > 0)
+          depth.push_back((double)bases / win);
+      }
+    }
+    bam_destroy1(aln);
+  }
+  if (!depth.empty()) {
+    sort(depth.begin(), depth.end());
+    t_depth = depth[depth.size() / 2];
+    spdlog::info("[MIN_VAF] tumour depth {:.1f} (median of {} windows of {} bp)",
+                 t_depth, depth.size(), win);
+  } else
+    spdlog::warn("[MIN_VAF] tumour depth not measurable; --min-vaf depth cap off");
+  if (hdr)
+    bam_hdr_destroy(hdr);
+  if (idx)
+    hts_idx_destroy(idx);
+  if (f)
+    hts_close(f);
+  return t_depth;
 }
 
 // True if the reference has an N within +-window bp of a (1-based) position.
@@ -3735,8 +3810,9 @@ void Caller::print_vcf_header() {
        << endl;
   cout << "##FILTER=<ID=POLYNORMAL,Description=\"The locus is length-polymorphic in the normal: at least gate_poly_frac of the spanning normal reads carry a same-type indel, regardless of its size (gate C).\">"
        << endl;
-  cout << "##FILTER=<ID=LOWVAF,Description=\"Tumour VAF (INFO/VAF) below "
-          "--min-vaf\">"
+  cout << "##FILTER=<ID=LOWVAF,Description=\"Tumour VAF below --min-vaf, with "
+          "the locus depth capped at 3 times the median tumour depth (INFO/VAF is "
+          "uncapped); a BND junction is LOWVAF only if both sides are\">"
        << endl;
   cout << "##FILTER=<ID=REPEATDEPTH,Description=\"Normal spanning depth exceeds gate_depth_factor times the median over the run: a mismapping sink, not a callable locus (gate D).\">"
        << endl;
