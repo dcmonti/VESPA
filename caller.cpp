@@ -3949,7 +3949,7 @@ void Caller::print_vcf_header() {
           "type\">"
        << endl;
   cout << "##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="
-          "\"Number of inserted, duplicated, inverted or deleted bases "
+          "\"Number of inserted, duplicated or deleted bases "
           "(negative for DEL), per VCF 4.4. For a deletion this is the "
           "deleted reference span; any bases inserted at the junction are "
           "reported separately in SVINSLEN/SVINSSEQ and are NOT netted out "
