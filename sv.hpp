@@ -110,6 +110,23 @@ public:
   // This BND was not observed: pair_bnd_mates() built it as the other side of a
   // junction seen from one breakend only (INFO flag MATEINFERRED).
   bool mate_inferred = false;
+  // Inverted junction of an INV record, as one breakend: POS (1-based) and BND
+  // ALT, read off the clip cluster (side, strands, SA segment). The record
+  // keeps type INV through every filter and gate; Caller::inv_to_bnd_pairs()
+  // writes each junction as a BND mate pair. inv_pos2/inv_alt2 hold the
+  // junction of the opposite orientation (the other side of a reciprocal
+  // inversion) when a record carrying it was merged into this one. inv_group
+  // names the reciprocal pooling group of the clip cluster: records of one
+  // group describe one event.
+  int inv_pos = 0;
+  string inv_alt;
+  int inv_pos2 = 0;
+  string inv_alt2;
+  string inv_group;
+  // VCF 4.4 EVENT / EVENTTYPE: records describing one rearrangement share
+  // EVENT. Empty: not written.
+  string event;
+  string event_type;
   // A tandem duplication found by the POA path as an insertion and written as
   // DUP (Caller::normalize_tandem_ins). Its evidence is the insertion it was
   // called as: collect_call_stats measures it as an INS of length l at s.

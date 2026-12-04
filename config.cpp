@@ -216,6 +216,8 @@ void Configuration::parse_options(int argc, char **argv) {
     max_cluster_dist = int_opt("max-cluster-dist", 0);
   if (results.count("min-mapq"))
     min_mapq = int_opt("min-mapq", 0, 255);
+  else if (mode == "smooth")
+    min_mapq = 20; // smooth keeps its original default
   if (results.count("accp"))
     accp = float_opt("accp", 0, 1);
   if (results.count("germline-min-ro"))

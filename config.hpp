@@ -52,7 +52,7 @@ static const char CALL_USAGE_MESSAGE[] =
   "      --no-require-sfs-overlap         do not require at least two original SFS to overlap the SV interval\n"
   "      --noht                           do not use haplotagging information even if present\n"
   // "      --noref                          do not report 0/0 calls\n"
-  "      --min-mapq <INT>                 minimum mapping quality (default: 20)\n"
+  "      --min-mapq <INT>                 minimum mapping quality (default: 60)\n"
   "  -l, --min-length-ratio <FLOAT>       minimum length ratio for two events to be considered the same allele (default: 0.97)\n"
   "      --max-cluster-dist <INT>         maximum distance for clustering SFSs (default: 0, auto-computed)\n"
   "      --hac-check                      also run the original O(n^3) clustering and report intervals that differ (debug, slow)\n"
@@ -125,7 +125,7 @@ public:
   uint flank = 100;
   uint ksize = 7;
   uint min_sv_length = 25;
-  uint min_mapq = 20;
+  uint min_mapq = 60; // default of call; smooth uses 20 (see config.cpp)
   int min_indel_length = 20;
   // Read floor of every call. With the default --min-vaf it is only the
   // absolute floor under the VAF threshold; used alone, it is the whole

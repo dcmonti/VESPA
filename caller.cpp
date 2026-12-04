@@ -14,6 +14,27 @@ static const long SAME_EVENT_TOL = 200;
 // Defined with the BND pairing, below Caller::run().
 static size_t drop_vetoed_mates(vector<SV> &records, const vector<SV> &vetoed);
 
+// An INV record merged into another (dedup below) may carry the inverted
+// junction of the opposite orientation: the other side of a reciprocal
+// inversion, whose two junctions predict nearly the same interval. The
+// survivor keeps it (SV::inv_pos2) so that both junctions are written. Two
+// records of the same orientation are one junction seen from its two sides.
+static bool inv_alt_left(const string &alt) {
+  return !alt.empty() && (alt[0] == '[' || alt[0] == ']');
+}
+static void absorb_inv_junction(SV &keep, const SV &drop) {
+  if (keep.type != "INV" || keep.inv_alt.empty() || !keep.inv_alt2.empty())
+    return;
+  const bool kl = inv_alt_left(keep.inv_alt);
+  if (!drop.inv_alt.empty() && inv_alt_left(drop.inv_alt) != kl) {
+    keep.inv_pos2 = drop.inv_pos;
+    keep.inv_alt2 = drop.inv_alt;
+  } else if (!drop.inv_alt2.empty() && inv_alt_left(drop.inv_alt2) != kl) {
+    keep.inv_pos2 = drop.inv_pos2;
+    keep.inv_alt2 = drop.inv_alt2;
+  }
+}
+
 // Primary tumour reads carrying [s, s+len] as one CIGAR D op (reciprocal
 // overlap >= 0.5): disjoint from the split reads of the same event (Mode B).
 uint Caller::count_through_del_reads(samFile *bam, hts_idx_t *idx,
@@ -1000,11 +1021,13 @@ void Caller::run() {
           if (b.w > a.w) {
             union_names(clipped_svs[j].reads, a.reads);
             union_names(clipped_svs[j].sa_reads, a.sa_reads);
+            absorb_inv_junction(clipped_svs[j], a);
             suppressed[i] = true;
             break;
           } else {
             union_names(clipped_svs[i].reads, b.reads);
             union_names(clipped_svs[i].sa_reads, b.sa_reads);
+            absorb_inv_junction(clipped_svs[i], b);
             suppressed[j] = true;
           }
         }
@@ -1220,6 +1243,7 @@ void Caller::run() {
     collect_call_stats(kept);
     apply_gates(kept);
     apply_min_vaf(kept);
+    inv_to_bnd_pairs(kept);
     pair_bnd_mates(kept);
     prov_calls(kept);
     for (const SV &sv : kept)
@@ -1370,6 +1394,9 @@ void Caller::pair_bnd_mates(vector<SV> &records) {
   for (size_t i = 0; i < records.size(); i++) {
     if (records[i].type != "BND")
       continue;
+    // Inverted-junction pairs come linked from inv_to_bnd_pairs().
+    if (records[i].event_type == "INV")
+      continue;
     records[i].mate_id.clear();
     Breakend b;
     if (!parse_breakend(records[i].altall, b))
@@ -1469,6 +1496,104 @@ void Caller::pair_bnd_mates(vector<SV> &records) {
                unbuildable);
 }
 
+// Write every INV record as BND mate pairs, one pair per inverted junction.
+// A symbolic <INV> POS..END states that the segment is inverted, i.e. both of
+// its junctions; an INV record here comes from one clip cluster on an inverted
+// SA and observes one junction. Its pair is the clip-side breakend (POS and
+// ALT as stored by the clipper) and the SA-side breakend built from that ALT
+// with the complementary orientation, each naming the other in ALT and MATEID:
+//
+//   '++' junction: t]chr:p]  on both records
+//   '--' junction: [chr:p[t  on both records
+//
+// A record that absorbed the opposite junction (absorb_inv_junction) gives two
+// pairs. Runs after every filter and gate, so the verdicts and evidence of the
+// INV record (WEIGHT, reads, stats, FILTER) are copied unchanged to each of its
+// records; SVLEN and END follow the BND convention. EVENTTYPE=INV on all of
+// them, and EVENT = the ID the INV record would have had, shared by the records
+// of one pooling group (SV::inv_group). The pairs are already linked, so
+// pair_bnd_mates() leaves them alone.
+void Caller::inv_to_bnd_pairs(vector<SV> &records) {
+  unordered_set<string> ids;
+  for (const SV &sv : records)
+    if (sv.type != "INV")
+      ids.insert(sv.idx);
+  auto unique_id = [&](const string &id) {
+    string u = id;
+    for (int k = 2; ids.count(u); ++k)
+      u = id + "_" + to_string(k);
+    ids.insert(u);
+    return u;
+  };
+  auto bnd_id = [](const string &chrom, long pos) {
+    return "BND_" + chrom + ":" + to_string(pos) + "-" + to_string(pos) + "_0";
+  };
+  unordered_map<string, string> group_event;
+  vector<SV> out;
+  out.reserve(records.size());
+  size_t n_inv = 0, n_pairs = 0, n_single = 0, n_two = 0;
+  for (SV &sv : records) {
+    if (sv.type != "INV" || sv.inv_alt.empty()) {
+      out.push_back(std::move(sv));
+      continue;
+    }
+    ++n_inv;
+    const string event =
+        sv.inv_group.empty()
+            ? sv.idx
+            : group_event.emplace(sv.inv_group, sv.idx).first->second;
+    auto emit = [&](int pos, const string &alt) {
+      SV x = sv;
+      x.type = "BND";
+      x.s = pos;
+      x.e = pos;
+      x.l = 0;
+      x.refall = string(chromosome_seqs[sv.chrom] + pos - 1, 1);
+      x.altall = alt;
+      x.inv_pos = x.inv_pos2 = 0;
+      x.inv_alt.clear();
+      x.inv_alt2.clear();
+      x.inv_group.clear();
+      x.event = event;
+      x.event_type = "INV";
+      x.prov = sv.prov + "|INV=" + sv.idx;
+      x.idx = unique_id(bnd_id(x.chrom, x.s));
+      Breakend b;
+      auto it = parse_breakend(alt, b) ? chromosome_seqs.find(b.mchrom)
+                                       : chromosome_seqs.end();
+      if (it == chromosome_seqs.end() || it->second == nullptr || b.mpos < 1 ||
+          b.mpos > (long)strlen(it->second)) {
+        ++n_single;
+        out.push_back(std::move(x));
+        return;
+      }
+      SV m = x;
+      m.chrom = b.mchrom;
+      m.s = (int)b.mpos;
+      m.e = m.s;
+      m.refall = string(it->second + b.mpos - 1, 1);
+      m.altall = breakend_alt(mate_left(b), mate_br(b), m.refall, x.chrom, x.s);
+      m.idx = unique_id(bnd_id(m.chrom, m.s));
+      x.mate_id = m.idx;
+      m.mate_id = x.idx;
+      ++n_pairs;
+      out.push_back(std::move(x));
+      out.push_back(std::move(m));
+    };
+    emit(sv.inv_pos, sv.inv_alt);
+    if (!sv.inv_alt2.empty()) {
+      ++n_two;
+      emit(sv.inv_pos2, sv.inv_alt2);
+    }
+  }
+  records.swap(out);
+  if (n_inv > 0)
+    spdlog::info("[INV] {} inverted-junction records written as {} BND pairs "
+                 "({} records with both junctions of a reciprocal inversion, "
+                 "{} breakends left single: partner locus not in reference).",
+                 n_inv, n_pairs, n_two, n_single);
+}
+
 void Caller::write_vcf() {
   // Exclusion first, pairing second: a mate is only linked to, or built for, a
   // record that is actually written.
@@ -1478,6 +1603,7 @@ void Caller::write_vcf() {
     if (!excluded_by_bed_or_N(sv))
       out.push_back(sv);
   svs.swap(out);
+  inv_to_bnd_pairs(svs);
   pair_bnd_mates(svs);
   prov_calls(svs);
   print_vcf_header();
@@ -3987,6 +4113,13 @@ void Caller::print_vcf_header() {
   cout << "##INFO=<ID=MATEINFERRED,Number=0,Type=Flag,Description=\"BND "
           "breakend not observed: built as the other side of a junction seen "
           "from its MATEID record only, whose evidence it carries\">"
+       << endl;
+  cout << "##INFO=<ID=EVENT,Number=A,Type=String,Description=\"ID of the "
+          "event this record belongs to: the BND records of one rearrangement "
+          "(e.g. the junctions of an inversion) share it\">"
+       << endl;
+  cout << "##INFO=<ID=EVENTTYPE,Number=A,Type=String,Description=\"Type of "
+          "the event this record belongs to (INV: an inverted junction)\">"
        << endl;
   cout << "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
        << endl;

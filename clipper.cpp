@@ -393,6 +393,37 @@ static void add_group_support(SV &sv, const Clip &self,
                   sv.type, sv.chrom, sv.s, sv.w, members.size(), n_self,
                   names.size(), sa_self, sa.size());
 }
+
+// Inverted junction of an opposite-strand clip cluster, stored on its INV
+// record (see SV::inv_pos): the clip-side breakend and the breakend ALT naming
+// the SA side, by the same rules as a BND (bnd_pos, bnd_alt). A left clip on an
+// inverted SA gives a '--' junction ([p[t), a right clip a '++' one (t]p]),
+// whichever strand the primary is on. inv_group is the pooling group, named
+// after its first member that is emitted (donors are not), so every record of
+// one group carries the same name; a cluster pooled with nothing names itself.
+static void set_inv_junction(SV &sv, const Clip &c, bool is_left, uint idx,
+                             const vector<pair<bool, uint>> &members,
+                             const vector<Clip> &lclips,
+                             const vector<Clip> &rclips) {
+  const uint pos = bnd_pos(c, is_left);
+  const string refbase(chromosome_seqs[c.chrom] + pos - 1, 1);
+  sv.inv_pos = (int)pos;
+  sv.inv_alt = bnd_alt(c, is_left, refbase);
+  pair<bool, uint> key(is_left, idx);
+  bool found = false;
+  for (const auto &m : members) {
+    const Clip &o = m.first ? lclips[m.second] : rclips[m.second];
+    if (o.donor)
+      continue;
+    // Left clips first, then by index: any fixed order serves.
+    const pair<int, uint> km(m.first ? 0 : 1, m.second);
+    const pair<int, uint> kk(key.first ? 0 : 1, key.second);
+    if (!found || km < kk)
+      key = m;
+    found = true;
+  }
+  sv.inv_group = c.chrom + ":" + (key.first ? "L" : "R") + to_string(key.second);
+}
 } // namespace
 
 Clipper::Clipper(const vector<Clip> &_clips) { clips = _clips; }
@@ -1375,6 +1406,7 @@ void Clipper::call(int threads,
                string refbase(chromosome_seqs[chrom] + s, 1);
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
                add_group_support(sv, lc, linv_mem[i], lclips, rclips);
+               set_inv_junction(sv, lc, true, i, linv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(lc, true) + "|w=" + to_string(eff_w);
                if (donor)
                  _p_donor[t].push_back(sv);
@@ -1597,6 +1629,7 @@ void Clipper::call(int threads,
                string refbase(chromosome_seqs[chrom] + s, 1);
                SV sv = SV("INV", chrom, s, refbase, "<INV>", inv_w, 0, 0, 0, true, l);
                add_group_support(sv, rc, rinv_mem[i], lclips, rclips);
+               set_inv_junction(sv, rc, false, i, rinv_mem[i], lclips, rclips);
                sv.prov = "clip|" + clip_src(rc, false) + "|w=" + to_string(eff_w);
                if (donor)
                  _p_donor[t].push_back(sv);

@@ -203,6 +203,9 @@ private:
 
   // Link, reconcile and complete the BND junction pairs of a final record list.
   void pair_bnd_mates(vector<SV> &records);
+  // Write each INV record as BND mate pairs, one per inverted junction, with
+  // EVENT/EVENTTYPE=INV; run on the final list, before pair_bnd_mates().
+  void inv_to_bnd_pairs(vector<SV> &records);
   void print_vcf_header();
 };
 

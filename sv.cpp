@@ -100,6 +100,10 @@ ostream &operator<<(ostream &os, const SV &sv) {
     os << "MATEID=" << sv.mate_id << ";";
   if (sv.mate_inferred)
     os << "MATEINFERRED;";
+  if (!sv.event.empty())
+    os << "EVENT=" << sv.event << ";";
+  if (!sv.event_type.empty())
+    os << "EVENTTYPE=" << sv.event_type << ";";
   // Junction detail, emitted only when present (not for a flush junction).
   if (sv.ins_len > 0) {
     os << "SVINSLEN=" << sv.ins_len << ";";
