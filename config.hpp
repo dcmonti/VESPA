@@ -160,9 +160,10 @@ public:
   int gate_min_reads = 2;
   float gate_tol_frac = 0.25;
   // gate_win: half-window (bp) where gate A looks for normal same-type indels
-  //   of matching length (measured: germline evidence can sit up to ~370 bp
-  //   from the breakpoint). Separate from gate_poly_win; the fetch region uses
-  //   the max of the two.
+  //   of matching length (the normal reads of a germline allele can place its
+  //   indel some hundred bp away from the tumour breakpoint, so the window is
+  //   wider than the breakpoint tolerance). Separate from gate_poly_win; the
+  //   fetch region uses the max of the two.
   int gate_win = 500;
   // ---- gate C: locus length-polymorphic in the normal ----------------------
   // Gate A compares lengths, so it cannot fire where the normal allele differs
@@ -170,9 +171,10 @@ public:
   // normal reads carries any same-type indel: is the locus polymorphic?
   // gate_poly_win: half-window (bp) centred on the breakpoint, not spanning the
   //   event, so a large deletion does not collect unrelated germline indels.
-  // gate_poly_frac: polymorphic above this. Measured: somatic changes of a
-  //   germline polymorphic allele sit at ~0.33-0.36, FPs at >= 0.44. Somatic
-  //   insertions where most normal reads carry one (> ~0.5) are lost.
+  // gate_poly_frac: polymorphic above this. Somatic changes of a germline
+  //   polymorphic allele leave a minority of normal reads with an indel,
+  //   artifacts at polymorphic loci a majority. Somatic insertions at loci
+  //   where most normal reads carry one are lost.
   // gate_poly_min_reads: absolute floor (2/4 is easily reached by chance);
   //   above gate_min_reads because gate A's length match is more specific.
   int gate_poly_win = 500;
@@ -181,9 +183,9 @@ public:
   // ---- gate D: mismapping sink --------------------------------------------
   // Gate C is diluted at satellite mismapping sinks (hundreds of carriers out
   // of tens of thousands of normal reads). Gate D flags loci whose normal depth
-  // exceeds this factor times the run's median n_exam (self-normalising; any
-  // factor 2-200 separates sinks, so 10 is loose). Normal depth only, so tumour
-  // copy gain cannot trigger it.
+  // exceeds this factor times the run's median n_exam (self-normalising; sinks
+  // exceed the median by orders of magnitude, so the factor is not critical).
+  // Normal depth only, so tumour copy gain cannot trigger it.
   int gate_depth_factor = 10;
   float gate_q = 0.85;   // P(a normal read of the right haplotype shows a het)
   float gate_conf = 0.95;

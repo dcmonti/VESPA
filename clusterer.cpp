@@ -655,7 +655,7 @@ void Clusterer::extend_alignment(bam1_t *aln, int index) {
       ++unknown;
       continue;
     }
-    // FIXME: understand why this is happening (seen on whole-genome runs)
+    // FIXME: understand why this is happening
     if ((uint)prekmer.second > postkmer.second + config->ksize) {
       spdlog::warn("Error on {}. SFS starting at {} (length {})", qname, sfs.qs,
                    sfs.l);
