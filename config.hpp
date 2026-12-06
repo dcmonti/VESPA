@@ -13,7 +13,7 @@ using namespace std;
 // clang-format off
 
 // printed by --version and written to the VCF header (##source)
-static const char VESPA_VERSION[] = "v1.0.1 (based on SVDSS v2.1.0)";
+static const char VESPA_VERSION[] = "v1.0.2 (based on SVDSS v2.1.0)";
 
 static const char MAIN_USAGE_MESSAGE[] =
   "vespa [index|smooth|search|call] --help\n"
