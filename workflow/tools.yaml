@@ -5,12 +5,12 @@
 
 vespa:
   repo: https://github.com/dcmonti/VESPA
-  tag: v1.0.1
+  tag: v1.0.2
   asset: vespa_linux_x86-64
-  sha256: 3e424390b17314b8cc5173784c4263e52463cc7e3add4b1897058697afef0f6f
+  sha256: 92fa00cb03cf70200cc97c63ccb11407572a5691657ada6e3c3a562959721215
 
 hifiasm:
   repo: https://github.com/ldenti/hifiasm
-  tag: v1.0.0-somatic
+  tag: v1.0.2-somatic
   asset: hifiasm_linux_x86-64
-  sha256: ad32741d2f49dbd72af588d457158643e24f80ab1c14aaab979183f7648399d2
+  sha256: b7f474a65b81ede77f9a967b8e646143a282d4ae745e93b3fad8952eca12c7dd

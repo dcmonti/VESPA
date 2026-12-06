@@ -32,7 +32,7 @@ rule call:
         # VAF threshold off: min_vaf: 0 is the read-count rule, and a vespa
         # older than --min-vaf still runs with it.
         min_vaf=f"--min-vaf {CALL['min_vaf']}" if float(CALL["min_vaf"]) > 0 else "",
-        clipped="--clipped --no-clipped-fallback" if CALL["clipped"] else "",
+        clipped="" if CALL["clipped"] else "--no-clipped",
         noht="--noht" if CALL["noht"] else "",
         bed=f"--bed-exclusion {EXCL_BED}" if EXCL_BED else "",
         dumps=(

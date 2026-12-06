@@ -10,7 +10,7 @@ Here the index holds the reference and the germline sequence of the patient: a d
 The SFS of the tumor reads against this index are then specific to the tumor sample, and they mark candidate somatic SVs.
 
 The steps are:
-1. error correction of the tumor and normal reads with a version of hifiasm that preserves somatic variants ([hifiasm v1.0.0-somatic](https://github.com/ldenti/hifiasm/tree/v1.0.0-somatic));
+1. error correction of the tumor and normal reads with a version of hifiasm that preserves somatic variants ([hifiasm v1.0.2-somatic](https://github.com/ldenti/hifiasm/tree/v1.0.2-somatic));
 2. index of the reference, the normal unitigs and the normal reads they miss; SFS of the tumor reads against it;
 3. calling from the SFS placed on the tumor alignments (clustering and partial-order assembly) and from the SFS at clipped alignments (breakpoint junctions);
 4. germline filtering with the normal reads.
@@ -93,7 +93,7 @@ The calls in `demo_results/call/calls.PASS.vcf` are those of `workflow/demo/expe
 ## Usage Guide
 
 The input is the HiFi reads of a tumor sample and of its matched normal sample (FASTQ, FASTA or unaligned BAM converted to FASTQ) and a reference genome.
-Besides `vespa`, the steps below use [hifiasm v1.0.0-somatic](https://github.com/ldenti/hifiasm/tree/v1.0.0-somatic), [minimap2](https://github.com/lh3/minimap2), [samtools](https://github.com/samtools/samtools), [bcftools](https://github.com/samtools/bcftools), Python 3 with [pysam](https://github.com/pysam-developers/pysam) for the helpers in `scripts/`, and, for haplotagging, [DeepVariant](https://github.com/google/deepvariant) and [whatshap](https://github.com/whatshap/whatshap).
+Besides `vespa`, the steps below use [hifiasm v1.0.2-somatic](https://github.com/ldenti/hifiasm/tree/v1.0.2-somatic), [minimap2](https://github.com/lh3/minimap2), [samtools](https://github.com/samtools/samtools), [bcftools](https://github.com/samtools/bcftools), Python 3 with [pysam](https://github.com/pysam-developers/pysam) for the helpers in `scripts/`, and, for haplotagging, [DeepVariant](https://github.com/google/deepvariant) and [whatshap](https://github.com/whatshap/whatshap).
 
 In the guide below the reference is `ref.fa` (the chromosomes to call on) and the reads are `tumor.fq.gz` and `normal.fq.gz`.
 
@@ -141,7 +141,7 @@ The `index` subcommand is a wrapper around `ropebwt3 build` (it exposes the same
 
 ```bash
 vespa call --reference ref.fa --bam tumor.ec.hp.bam --sfs tumor.dedup.sfs --normal-contigs-bam normal.ec.hp.bam \
-  --bed-exclusion excluded.bed --clipped --no-clipped-fallback \
+  --bed-exclusion excluded.bed \
   --min-sv-length 50 --min-mapq 60 --threads 16 > calls.unsorted.vcf
 bcftools sort calls.unsorted.vcf -o calls.vcf
 ```
@@ -161,7 +161,7 @@ Somatic calls are those with `FILTER=PASS`.
 ## Reproducing the paper
 
 The scripts that produce the callsets and the evaluations of the paper, with the download of their inputs, are in [VESPA-experiments](https://github.com/dcmonti/VESPA-experiments).
-They use the release v1.0.1.
+They use the release v1.0.2.
 
 ## License
 
