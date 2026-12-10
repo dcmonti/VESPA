@@ -285,7 +285,7 @@ if HT_MODE == "deepvariant" and HT["container_runtime"] not in ("singularity", "
     _die("haplotag.container_runtime must be singularity, apptainer or docker.")
 
 # ---- HPC flags: one definition shared by index and search ----
-HPC_FLAG = f"--hpc --hpc-cap {int(IDX['hpc_cap'])}" if IDX["hpc"] else ""
+HPC_FLAG = f"--hpc-cap {int(IDX['hpc_cap'])}" if IDX["hpc"] else "--no-hpc"
 
 
 # ---- EC threshold flags ----
@@ -339,7 +339,6 @@ FULL_FMD = out("index", "full.fmd")
 NORMAL_SFS = out("search", "normal.sfs")
 MISSING_READS = out("search", "normal.missing.fa.gz")
 TUMOR_SFS = out("search", "tumor.sfs")
-TUMOR_SFS_FINAL = out("search", "tumor.final.sfs")
 CALLS_VCF = out("call", "calls.vcf")
 CALLS_PASS = out("call", "calls.PASS.vcf")
 

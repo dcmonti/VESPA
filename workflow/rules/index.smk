@@ -77,7 +77,8 @@ rule search_normal:
     shell:
         """
         {params.vespa} search --index {input.fmd[0]} --fastx {input.reads} \
-            --bsize {params.bsize} --threads {threads} {params.hpc} > {output.sfs} 2> {log}
+            --bsize {params.bsize} --threads {threads} {params.hpc} \
+            --max-length 0 > {output.sfs} 2> {log}
         {params.checks}
         """
 

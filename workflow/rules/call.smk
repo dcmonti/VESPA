@@ -15,7 +15,7 @@ rule call:
         ref=CALL_REF,
         tumor=call_bam("tumor"),
         normal=call_bam("normal"),
-        sfs=TUMOR_SFS_FINAL,
+        sfs=TUMOR_SFS,
     output:
         vcf=temp(out("call", "calls.unsorted.vcf")),
         **({"clusters": out("call", "calls.clusters")} if CALL["save_clusters"] else {}),

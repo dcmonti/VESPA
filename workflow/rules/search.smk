@@ -1,6 +1,6 @@
 # ============================================================
 # Tumor search: sample-specific strings (SFS) of the tumor EC reads against the
-# full index, then deduplication and length cap.
+# full index; vespa search drops duplicates and SFS over search.max_sfs_length.
 # ============================================================
 
 
@@ -15,6 +15,7 @@ rule search_tumor:
         vespa=VESPA,
         bsize=SRCH["bsize"],
         hpc=HPC_FLAG,
+        max_length=SRCH["max_sfs_length"],
         checks=_search_checks(TUMOR_SFS, log("search_tumor")),
     threads: THREADS["vespa"]
     log:
@@ -24,21 +25,8 @@ rule search_tumor:
     shell:
         """
         {params.vespa} search --index {input.fmd[0]} --fastx {input.reads} \
-            --bsize {params.bsize} --threads {threads} {params.hpc} > {output.sfs} 2> {log}
+            --bsize {params.bsize} --threads {threads} {params.hpc} \
+            --max-length {params.max_length} > {output.sfs} 2> {log}
         {params.checks}
         """
 
-
-rule dedup_sfs:
-    input:
-        sfs=TUMOR_SFS,
-    output:
-        sfs=TUMOR_SFS_FINAL,
-    params:
-        max_length=SRCH["max_sfs_length"],
-    log:
-        log("dedup_sfs"),
-    conda:
-        os.path.join(ENVS, "python.yml")
-    shell:
-        "python3 {SCRIPTS}/dedup_sfs.py {input.sfs} {output.sfs} --max-length {params.max_length} 2> {log}"

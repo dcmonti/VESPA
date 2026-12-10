@@ -7,7 +7,7 @@
 #     -> minimap2 of the raw and of the EC reads
 #     -> [haplotagging: DeepVariant + whatshap on the raw reads, or a phased VCF]
 #     -> FMD index: reference + normal unitigs + normal reads the unitigs miss
-#     -> vespa search (tumor) -> dedup -> vespa call
+#     -> vespa search (tumor) -> vespa call
 #     -> call/calls.vcf, call/calls.PASS.vcf
 #
 # Run:  snakemake --configfile config.yaml --cores 64 [--sdm conda]

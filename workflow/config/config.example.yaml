@@ -101,7 +101,8 @@ index:
 # ---- vespa search ---------------------------------------------------------
 search:
   bsize: 10000
-  # Drop SFS longer than this before calling (0 = no cap).
+  # vespa search --max-length for the tumor search: SFS longer than this are
+  # dropped (0 = no cap). The normal search runs without a cap.
   max_sfs_length: 500
 
 # ---- vespa call -----------------------------------------------------------

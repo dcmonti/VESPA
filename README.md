@@ -123,24 +123,23 @@ python scripts/tag_bam_from_list.py tumor.ec.bam tumor.haplotags.tsv tumor.ec.hp
 ### 3. Index and SFS
 
 ```bash
-# base index: reference + normal unitigs, homopolymers capped at 2
-vespa index -d -m 4G -t16 -p 0 --hpc --hpc-cap 2 ref.fa normal.r_utg.fa -o base.fmd
-# normal reads that still produce SFS: germline sequence the unitigs miss
-vespa search --index base.fmd --fastx normal.ec.fa --threads 16 --hpc --hpc-cap 2 > normal.sfs
+# base index: reference + normal unitigs (homopolymers capped at 2 by default)
+vespa index -d -m 4G -t16 -p 0 ref.fa normal.r_utg.fa -o base.fmd
+# normal reads that still produce SFS, with no length cap: germline sequence the unitigs miss
+vespa search --index base.fmd --fastx normal.ec.fa --threads 16 --max-length 0 > normal.sfs
 python scripts/extract_missing_reads.py normal.sfs normal.ec.fa missing.fa.gz
 # full index: base index + those reads
-vespa index -d -m 4G -t16 -p 0 --hpc --hpc-cap 2 -i base.fmd missing.fa.gz -o full.fmd
-# SFS of the tumor reads, deduplicated, without SFS longer than 500 bp
-vespa search --index full.fmd --fastx tumor.ec.fa --threads 16 --hpc --hpc-cap 2 > tumor.sfs
-python scripts/dedup_sfs.py tumor.sfs tumor.dedup.sfs --max-length 500
+vespa index -d -m 4G -t16 -p 0 -i base.fmd missing.fa.gz -o full.fmd
+# SFS of the tumor reads: duplicates and SFS longer than 500 bp are dropped by default
+vespa search --index full.fmd --fastx tumor.ec.fa --threads 16 > tumor.sfs
 ```
-The `index` subcommand is a wrapper around `ropebwt3 build` (it exposes the same interface), with `--hpc` and `--hpc-cap` added.
-`index` and `search` must use the same `--hpc-cap`.
+The `index` subcommand is a wrapper around `ropebwt3 build` (it exposes the same interface), with `--no-hpc` and `--hpc-cap` added.
+By default `index` and `search` homopolymer-compress their inputs, with each run capped at 2 copies; `index` and `search` must use the same settings.
 
 ### 4. Calling
 
 ```bash
-vespa call --reference ref.fa --bam tumor.ec.hp.bam --sfs tumor.dedup.sfs --normal-contigs-bam normal.ec.hp.bam \
+vespa call --reference ref.fa --bam tumor.ec.hp.bam --sfs tumor.sfs --normal-contigs-bam normal.ec.hp.bam \
   --bed-exclusion excluded.bed \
   --min-sv-length 50 --min-mapq 60 --threads 16 > calls.unsorted.vcf
 bcftools sort calls.unsorted.vcf -o calls.vcf
