@@ -7,7 +7,7 @@ vespa:
   repo: https://github.com/dcmonti/VESPA
   tag: v1.0.2
   asset: vespa_linux_x86-64
-  sha256: 92fa00cb03cf70200cc97c63ccb11407572a5691657ada6e3c3a562959721215
+  sha256: bb06a96c06175349805f5fc026c882ee6d67c907c6dad3f97967932ea19c76c0
 
 hifiasm:
   repo: https://github.com/ldenti/hifiasm
