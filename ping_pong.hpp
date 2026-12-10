@@ -10,6 +10,7 @@
 #include <omp.h>
 #include <pthread.h>
 #include <sstream>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -65,6 +66,9 @@ private:
 
   int bam_mode;
   int reads_processed = 0;
+  // output_batch counters: SFS after assembly, exact duplicates within a read
+  // and SFS over --max-length dropped, SFS written
+  int64_t n_sfs_in = 0, n_sfs_dup = 0, n_sfs_long = 0, n_sfs_out = 0;
   bool hpc_mode = false;
 
   gzFile fastq_file;

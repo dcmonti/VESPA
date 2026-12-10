@@ -3915,11 +3915,9 @@ void Caller::filter_sv_chains() {
 void Caller::print_vcf_header() {
   cout << "##fileformat=VCFv4.2" << endl;
   cout << "##source=VESPA " << VESPA_VERSION << endl;
-  cout << "##reference=ftp://ftp.1000genomes.ebi.ac.uk/vol1/ftp/"
-          "data_collections/HGSVC2/technical/reference/"
-          "20200513_hg38_NoALT/"
-          "hg38.no_alt.fa.gz"
-       << endl;
+  // file name of --reference, without its directory
+  const string &ref = config->reference;
+  cout << "##reference=" << ref.substr(ref.find_last_of('/') + 1) << endl;
   for (size_t i = 0; i < chromosomes.size(); ++i) {
     cout << "##contig=<ID=" << chromosomes[i]
          << ",length=" << strlen(chromosome_seqs[chromosomes[i]]) << ">"

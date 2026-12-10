@@ -34,8 +34,9 @@ static const char SEARCH_USAGE_MESSAGE[] =
   "      --bsize <INT>                    batch size (default: 10000)\n"
   "      --noputative                     when input is smoothed bam, do not filter unsmoothed reads (default: putative)\n"
   "      --noassemble                     do not assemble specific strings overlapping on a read (default: assemble)\n"
-  "      --hpc                            homopolymer-compress reads before search; the index must have been built with --hpc\n"
-  "      --hpc-cap <INT>                  cap each homopolymer run at INT copies (default: 1 = full collapse); must match the index\n"
+  "      --no-hpc                         do not homopolymer-compress reads before search (default: compress); must match the index\n"
+  "      --hpc-cap <INT>                  cap each homopolymer run at INT copies (default: 2; 1 = full collapse); must match the index\n"
+  "      --max-length <INT>               drop specific strings longer than INT bp of the read (default: 500; 0: no cap)\n"
   "      --omax <INT>                     number of SFS buffered before they are written to the output (default: 100000)\n"
   "      --threads <INT>                  number of threads to use (default: 4)\n"
   "      --verbose                        print debug messages\n"
@@ -117,8 +118,11 @@ public:
   // pingpong.search
   bool assemble = true;
   bool putative = true;
-  bool hpc = false; // homopolymer-compressed search (requires HPC-built index)
-  int hpc_cap = 1;  // cap per homopolymer run (1 = full collapse); must match index
+  bool hpc = true; // homopolymer-compressed search (requires HPC-built index)
+  int hpc_cap = 2; // cap per homopolymer run (1 = full collapse); must match index
+  // search: SFS longer than this (in bp of the original read, after assembly)
+  // are not written; 0 disables the cap.
+  int max_sfs_length = 500;
   int overlap = -1; // fixed: not settable from the command line
   int max_output = 100000;
   // call

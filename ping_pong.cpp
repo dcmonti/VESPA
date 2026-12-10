@@ -282,12 +282,24 @@ void PingPong::output_batch(int b) {
           assembled_SFSs = Assembler().assemble(read.second);
         }
         bool is_first = true;
+        set<pair<int, int>> seen; // (start, length) already met in this read
         for (const SFS &sfs : assembled_SFSs) {
+          ++n_sfs_in;
+          if (!seen.insert({sfs.qs, sfs.l}).second) {
+            ++n_sfs_dup;
+            continue;
+          }
+          // the length is in bp of the original read, also in HPC mode
+          if (config->max_sfs_length > 0 && sfs.l > config->max_sfs_length) {
+            ++n_sfs_long;
+            continue;
+          }
           // optimize file output size by not outputting read name for every
-          // SFS
+          // SFS: the first SFS written for a read carries its name
           cout << (is_first ? read.first : "*") << "\t" << sfs.qs << "\t"
                << sfs.l << "\t" << sfs.htag << "\t" << endl;
           is_first = false;
+          ++n_sfs_out;
         }
       }
       batch.clear();
@@ -464,6 +476,10 @@ int PingPong::search() {
   cerr << endl;
 
   output_batch(obatches.size());
+  spdlog::info("SFS: {} computed, {} duplicates and {} longer than {} bp "
+               "dropped, {} written",
+               n_sfs_in, n_sfs_dup, n_sfs_long, config->max_sfs_length,
+               n_sfs_out);
 
   // cleanup
   if (bam_mode) {

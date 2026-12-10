@@ -85,6 +85,8 @@ Configuration::Configuration()
     ("noassemble", "", cxxopts::value<bool>()->default_value("false"))
     ("noputative", "", cxxopts::value<bool>()->default_value("false"))
     ("hpc", "", cxxopts::value<bool>()->default_value("false"))
+    ("no-hpc", "", cxxopts::value<bool>()->default_value("false"))
+    ("max-length", "", cxxopts::value<int>())
     ("hpc-cap", "", cxxopts::value<int>())
     ("version", "Print version information.")
     ("h,help", "Print this help.")
@@ -101,7 +103,7 @@ static const map<string, set<string>> SUBCOMMAND_OPTIONS = {
      {"reference", "bam", "min-mapq", "min-indel-length", "accp", "bsize"}},
     {"search",
      {"index", "bam", "fastx", "bsize", "omax", "noputative", "noassemble",
-      "hpc", "hpc-cap"}},
+      "hpc", "no-hpc", "hpc-cap", "max-length"}},
     {"call",
      {"reference", "bam", "sfs", "poa", "clusters", "clip-clusters",
       "call-provenance", "normal-contigs-bam", "bed-exclusion", "bsize",
@@ -288,7 +290,14 @@ void Configuration::parse_options(int argc, char **argv) {
   // noref = results["noref"].as<bool>();
   assemble = !(results["noassemble"].as<bool>());
   putative = !(results["noputative"].as<bool>());
-  hpc = results["hpc"].as<bool>();
+  // HPC is on by default; --hpc is still accepted (no-op) for older scripts.
+  if (results["no-hpc"].as<bool>()) {
+    if (results["hpc"].as<bool>())
+      fail("--hpc and --no-hpc are mutually exclusive");
+    hpc = false;
+  }
+  if (results.count("max-length"))
+    max_sfs_length = int_opt("max-length", 0);
   if (results.count("hpc-cap"))
     hpc_cap = int_opt("hpc-cap", 1);
   version = results["version"].as<bool>();

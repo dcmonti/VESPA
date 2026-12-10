@@ -38,8 +38,8 @@ void touch_file(const string &p) {
 } // namespace
 
 int run_index(int argc, char **argv) {
-  bool hpc_mode = false;
-  int hpc_cap = 1;
+  bool hpc_mode = true; // default, as in search; --no-hpc turns it off
+  int hpc_cap = 2;
   string output_fmd;
   string append_idx;
   vector<char *> new_argv;
@@ -50,6 +50,7 @@ int run_index(int argc, char **argv) {
   // a single input file and can use its overlapped SAIS/merge pipeline.
   string hpc_tmp_path;
   bool hpc_tmp_created = false;
+  bool has_input = false; // no positional input: usage request
 
   // Pre-scan for HPC settings so positional FASTA compression below uses the
   // right cap regardless of argument order.
@@ -57,6 +58,8 @@ int run_index(int argc, char **argv) {
     string tok = argv[i];
     if (tok == "--hpc")
       hpc_mode = true;
+    else if (tok == "--no-hpc")
+      hpc_mode = false;
     else if (tok == "--hpc-cap" && i + 1 < argc)
       hpc_cap = atoi(argv[i + 1]);
     else if (tok.rfind("--hpc-cap=", 0) == 0)
@@ -69,7 +72,7 @@ int run_index(int argc, char **argv) {
 
   for (int i = 1; i < argc; ++i) {
     string tok = argv[i];
-    if (tok == "--hpc") {
+    if (tok == "--hpc" || tok == "--no-hpc") {
       continue; // consumed in pre-scan
     }
     if (tok == "--hpc-cap") {
@@ -109,6 +112,7 @@ int run_index(int argc, char **argv) {
       continue;
     }
     // positional FASTA input
+    has_input = true;
     if (hpc_mode) {
       if (!hpc_tmp_created) {
         // Honor $TMPDIR (fall back to /tmp) so the possibly-large concatenated
@@ -150,7 +154,7 @@ int run_index(int argc, char **argv) {
     }
   }
 
-  if (hpc_mode) {
+  if (hpc_mode && has_input) {
     if (output_fmd.empty()) {
       spdlog::critical(
           "--hpc requires -o <fmd> so a sidecar marker can be written");
@@ -177,6 +181,12 @@ int run_index(int argc, char **argv) {
   }
 
   spdlog::info("We rely on 'ropebwt3 build' - just exposing it for convenience");
+  if (!has_input)
+    cerr << "VESPA options:\n"
+            "    --no-hpc        do not homopolymer-compress the inputs (default: "
+            "compress); must match search\n"
+            "    --hpc-cap INT   cap each homopolymer run at INT copies [2]; must "
+            "match search\n";
   int rc = main_build(static_cast<int>(new_argv.size()), new_argv.data());
 
   for (const auto &p : tmp_files)
@@ -184,7 +194,7 @@ int run_index(int argc, char **argv) {
   for (auto s : owned_strings)
     free(s);
 
-  if (hpc_mode && rc == 0) {
+  if (hpc_mode && has_input && rc == 0) {
     touch_file(output_fmd + ".hpc");
     spdlog::info("HPC marker written: {}.hpc", output_fmd);
   }
